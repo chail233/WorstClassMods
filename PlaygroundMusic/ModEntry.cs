@@ -28,7 +28,7 @@ namespace PlaygroundMusic
         internal static FieldInfo Bound = AccessTools.Field(typeof(PlaygroundBroadcastComponent), "bound");
         private static readonly FieldInfo Version = AccessTools.Field(typeof(PlaygroundBroadcastComponent), "version");
         private static readonly FieldInfo TrickElapsed = AccessTools.Field(typeof(PlaygroundBroadcastComponent), "trickElapsed");
-        private static readonly MethodInfo PlayCurrentMusicOriginal = AccessTools.Method(typeof(PlaygroundBroadcastComponent), "PlayCurrentMusic");
+        private static readonly MethodInfo RefreshMusicMethod = AccessTools.Method(typeof(PlaygroundBroadcastComponent), "RefreshMusic");
         private static readonly MethodInfo CreateStateOriginal = AccessTools.Method(typeof(PlaygroundBroadcastComponent), "CreateState");
         private static readonly MethodInfo StopOriginal = AccessTools.Method(typeof(PlaygroundBroadcastComponent), "StopMusic");
 
@@ -86,7 +86,7 @@ namespace PlaygroundMusic
             try
             {
                 Sequence.SetValue(null, extended);
-                harmony.Patch(AccessTools.Method(typeof(PlaygroundBroadcastComponent), "PlayCurrentMusic"), prefix: new HarmonyMethod(typeof(ModEntry), "BeforePlay"));
+                harmony.Patch(RefreshMusicMethod, prefix: new HarmonyMethod(typeof(ModEntry), nameof(BeforePlay)));
                 harmony.Patch(AccessTools.Method(typeof(PlaygroundBroadcastComponent), "StopMusic"), prefix: new HarmonyMethod(typeof(ModEntry), "BeforeStop"));
                 harmony.Patch(AccessTools.Method(typeof(PlaygroundBroadcastComponent), "OnUpdate"), postfix: new HarmonyMethod(typeof(ModEntry), "AfterUpdate"));
                 harmony.Patch(AccessTools.Method(typeof(PlaygroundBroadcastComponent), "CompleteSwitch"), prefix: new HarmonyMethod(typeof(ModEntry), "ResetScoreClock"));
@@ -202,8 +202,13 @@ namespace PlaygroundMusic
             }
             if (index > CustomIndex) return false;
             if (!ClassroomManager.IsSingletonActive() ||
-                (ClassroomManager.Instance.curState != EClassroomState.Prepare && ClassroomManager.Instance.curState != EClassroomState.Classing) ||
-                !(bool)Bound.GetValue(__instance) || __instance.owner == null || __instance.owner.transform == null)
+                (ClassroomManager.Instance.curState != EClassroomState.Prepare && ClassroomManager.Instance.curState != EClassroomState.Classing))
+            {
+                // 新版 RefreshMusic 在课程外负责停播，保留原生清理流程。
+                BeforeStop(__instance);
+                return true;
+            }
+            if (!(bool)Bound.GetValue(__instance) || __instance.owner == null || __instance.owner.transform == null)
                 return false;
             if (completedOwner == __instance && completedVersion == version) return false;
             MusicBag bag;
@@ -327,7 +332,7 @@ namespace PlaygroundMusic
             Index.SetValue(component, (byte)1);
             Version.SetValue(component, version + 1u);
             TrickElapsed.SetValue(component, 0f);
-            PlayCurrentMusicOriginal.Invoke(component, null);
+            RefreshMusicMethod.Invoke(component, null);
             var state = (PlaygroundBroadcastState_S2C)CreateStateOriginal.Invoke(component, new object[] { false });
             RoomManager.Instance.BroadcastToAllExceptHost(state, 0);
             Log("[状态] 共享曲目不可用，房间回退到原版操场音乐。");

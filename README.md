@@ -8,7 +8,7 @@
 
 | Mod | 游戏 ID | 版本 | 说明 |
 | --- | --- | --- | --- |
-| 🎵 PlaygroundMusic（外高音乐扩展） | `worstclass.playgroundmusic` | 1.0.0 | 扩展操场广播柱曲库，播放本地 MP3 |
+| 🎵 PlaygroundMusic（外高音乐扩展） | `worstclass.playgroundmusic` | 1.0.1 | 扩展操场广播柱曲库，播放本地 MP3 |
 | 🐷 TrickMole（混的入） | `worstclass.trickmole` | 1.8.0 | 每节课随机一名"混的入"的内鬼玩法 |
 
 ### 🎵 PlaygroundMusic — 操场音乐扩展

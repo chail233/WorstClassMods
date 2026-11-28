@@ -219,6 +219,8 @@ namespace BioChem
         private static float mgNextFireAt;       // 连发下次可射击时间（本地节流）
         private static uint mgShotSeq;           // 虚拟弹体 UID 序号
         private const ulong VirtualShotUidBase = 0x6000000000000000UL; // 虚拟弹体 UID 高位标记（真实 UID 远小于此）
+        private const int ShotSequenceBits = 28;
+        private const uint ShotSequenceMask = (1u << ShotSequenceBits) - 1;
         private static readonly Dictionary<ulong, float> mgFireUntil = new Dictionary<ulong, float>(); // 服务端射击限频
         private static TaserHit_S2C? acceptedTaserHit;
         private static bool suppressVanillaStun;     // 本次原生 OnTaserImpact 结算期间屏蔽 TryStun
@@ -934,11 +936,7 @@ namespace BioChem
             mgNextFireAt = Time.unscaledTime + (pistol ? Config.pistolFireInterval : Config.fireInterval);
             if (pistol) { if (SelfPistolAmmo > 0) selfPistolAmmo--; } // 本地乐观扣减，服务端 PistolAmmoSync 随后校准
             else if (selfDartAmmo > 0) selfDartAmmo--;
-            // 虚拟弹体 UID：bit62-61 高位标记（AK=0x6000… / 手枪=0x7000… bit60）+ bit60-32 玩家 UID（截 29 位）+ bit31-0 序号，
-            // 绝不与真实 unit UID 撞；间隔小于弹体飞行时间时弹体重叠，唯一 UID 保证注册/命中/销毁互不干扰
-            ulong shotUid = (pistol ? PistolShotUidBase : VirtualShotUidBase)
-                | ((self.UID & 0x1FFFFFFFUL) << 32)
-                | (uint)(pistol ? ++pistolShotSeq : ++mgShotSeq);
+            ulong shotUid = ComposeShotUid(self.UID, pistol ? ++pistolShotSeq : ++mgShotSeq, pistol);
             shot.accepted = true;
             shot.userUID = self.UID;
             shot.itemUID = shotUid;
@@ -1034,7 +1032,8 @@ namespace BioChem
                 if (sender == 0 || infected.Contains(sender)) return; // 感染者没有武器
                 bool pistol = StudentWeapons.ServerSelectionOf(sender) == StudentWeaponSlot.Secondary;
                 if (Time.unscaledTime < (mgFireUntil.TryGetValue(sender, out float until) ? until : 0f)) return;
-                if (message.TargetUID < VirtualShotUidBase) return; // 虚拟 UID 必须带高位标记
+                uint sequence = (uint)(message.TargetUID & ShotSequenceMask);
+                if (message.TargetUID != ComposeShotUid(sender, sequence, pistol)) return;
                 if (pistol ? GetPistolAmmo(sender) <= 0 : GetDartAmmo(sender) <= 0) return; // 备弹耗尽：服务端拒发
                 if (float.IsNaN(message.Origin.x) || float.IsInfinity(message.Origin.x)
                     || float.IsNaN(message.Direction.x) || float.IsInfinity(message.Direction.x)) return;
@@ -1111,6 +1110,14 @@ namespace BioChem
             if (!suppressVanillaStun) return true;
             __result = false;
             return false;
+        }
+
+        private static ulong ComposeShotUid(ulong playerUid, uint sequence, bool pistol)
+        {
+            // 高 4 位区分武器，中间 32 位保留完整入房编号，低 28 位记录弹体序号。
+            return (pistol ? PistolShotUidBase : VirtualShotUidBase)
+                | ((ulong)UnitUID.GetJoinId(playerUid) << ShotSequenceBits)
+                | (sequence & ShotSequenceMask);
         }
 
         // 连发吹箭的虚拟弹体 UID（高位 0b011）；真实 unit UID 远小于该段

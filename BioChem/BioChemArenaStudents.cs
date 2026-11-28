@@ -63,7 +63,7 @@ namespace BioChem
                 {
                     if (!NavMesh.SamplePosition(spawn, out NavMeshHit hit, 1f, filter) || !bounds.Contains(hit.position)) continue;
                     anchor = hit.position;
-                    navigation = new PlaygroundNavigationArea(surface, area);
+                    navigation = new PlaygroundNavigationArea(surface, area, room: null);
                     ModEntry.Log("[状态] 生化地图 AI 学生导航已就绪，本局生成 " + targetCount + " 名");
                     return;
                 }
