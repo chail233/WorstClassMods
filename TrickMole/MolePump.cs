@@ -37,7 +37,7 @@ namespace TrickMole
                 lines.Add(pair.Value.name + "：" + who);
             }
 
-            // 本地玩家被挂罚站柱 → 技能禁用提示（FSM 状态全端同步；免伤是被动技能，不受此限）
+            // 本地玩家被挂罚站柱时，提示主动技能禁用。
             bool punished = myRole != null
                 && (myRole.canBroadcast || myRole.canPush || hasSprint)
                 && UnitManager.Instance.GetUnitByUID(UnitManager.Instance.localPlayerUID) is Unit self
@@ -81,7 +81,9 @@ namespace TrickMole
                 }
                 if (myRole.canBroadcast && !hasSprint)
                 {
-                    if (ModEntry.musicPlaying) lines.Add("广播播放中…再按 " + ModEntry.RoleBKey + " 停止");
+                    if (ModEntry.musicPlaying)
+                        lines.Add(ModEntry.IsBroadcastOwner(UnitManager.Instance.localPlayerUID)
+                            ? "广播播放中…再按 " + ModEntry.RoleBKey + " 停止" : "其他玩家正在广播");
                     else if (!punished && ModEntry.ClientCooldownRemain > 0f) lines.Add("广播冷却中…");
                     else if (!punished) lines.Add("按 " + ModEntry.RoleBKey + " 播放广播（曲库 " + (ModEntry.MusicPool.Length + PmBridge.SharedTrackCount) + " 首）");
                 }
@@ -147,6 +149,7 @@ namespace TrickMole
             writer.WriteUInt(message.AudioEvent);
             writer.WriteString(message.Hash);
             writer.WriteDouble(message.Started);
+            writer.WriteFloat(message.Cooldown);
         }
 
         internal static MoleMusicMessage ReadMusic(NetworkReader reader)
@@ -157,7 +160,8 @@ namespace TrickMole
                 UnitUID = reader.ReadULong(),
                 AudioEvent = reader.ReadUInt(),
                 Hash = reader.ReadString(),
-                Started = reader.ReadDouble()
+                Started = reader.ReadDouble(),
+                Cooldown = reader.ReadFloat()
             };
         }
 
@@ -182,6 +186,8 @@ namespace TrickMole
         {
             writer.WriteByte(message.Kind);
             writer.WriteULong(message.StudentUID);
+            writer.WriteInt(message.Charges);
+            writer.WriteFloat(message.IdleSeconds);
         }
 
         internal static MoleImmunityMessage ReadImmunity(NetworkReader reader)
@@ -189,7 +195,9 @@ namespace TrickMole
             return new MoleImmunityMessage
             {
                 Kind = reader.ReadByte(),
-                StudentUID = reader.ReadULong()
+                StudentUID = reader.ReadULong(),
+                Charges = reader.ReadInt(),
+                IdleSeconds = reader.ReadFloat()
             };
         }
     }

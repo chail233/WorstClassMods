@@ -137,8 +137,10 @@ namespace TrickMole
             public string Label;
             public float Step, Min, Max;
             public bool Int;
+            public bool NerdOnly;
             public Func<RoleDef, float> Get;
             public Action<RoleDef, float> Set;
+            public GameObject Cell;
             public Button MinusBtn, PlusBtn;
             public Text ValueText;
         }
@@ -177,6 +179,8 @@ namespace TrickMole
                 Get=r=>r.sightAngleDegrees, Set=(r,v)=>r.sightAngleDegrees=Mathf.RoundToInt(v) },
             new NumField { Label="视锥距离(米,0=10)", Step=0.5f, Min=0f, Max=30f,
                 Get=r=>r.sightDistance, Set=(r,v)=>r.sightDistance=v },
+            new NumField { Label="救援奖励(分)", Step=1, Min=0, Max=RoleDef.MaxNerdRescueScore, Int=true, NerdOnly=true,
+                Get=r=>r.nerdRescueScore, Set=(r,v)=>r.nerdRescueScore=Mathf.RoundToInt(v) },
         };
 
         private static Button toggleBroadcast, togglePush;
@@ -215,14 +219,14 @@ namespace TrickMole
                 lightBg ? new Color(0.45f, 0.42f, 0.38f, 1f) : new Color(0.75f, 0.75f, 0.75f, 1f));
             Place(nameHint.rectTransform, new Vector2(0f, 1f), new Vector2(0f, 1f), new Vector2(240f, rowH - 4f), new Vector2(pad + 76f + 168f, nameY));
 
-            // 步进器网格：16 项 = 8 行 × 2 列
+            // 步进器网格下方留一行放技能开关。
             float gridTop = (rowH + 6f) * 2f;
             float noteH = 58f;
             float gridH = Mathf.Max(180f, h - gridTop - noteH);
             var gridGo = new GameObject("数值网格", typeof(RectTransform));
             gridGo.transform.SetParent(parent, false);
             Place(gridGo.GetComponent<RectTransform>(), new Vector2(0f, 1f), new Vector2(0f, 1f), new Vector2(w - pad * 2f, gridH), new Vector2(pad, -gridTop));
-            BuildGrid(gridGo.transform, w - pad * 2f, gridH, rowH);
+            BuildGrid(gridGo.transform, w - pad * 2f, gridH);
 
             // 提示行
             noteText = NewText(parent, "提示", "", Mathf.Max(13, baseFontSize - 6), TextAnchor.UpperLeft, bodyInk);
@@ -230,16 +234,18 @@ namespace TrickMole
             noteText.verticalOverflow = VerticalWrapMode.Overflow;
         }
 
-        private static void BuildGrid(Transform parent, float innerW, float bodyH, float rowH)
+        private static void BuildGrid(Transform parent, float innerW, float bodyH)
         {
-            rowH = Mathf.Clamp(bodyH / 9f, 26f, 36f);
+            int rows = (NumFields.Length + 1) / 2;
+            float rowH = Mathf.Min(bodyH / (rows + 1), 36f);
             float cellW = (innerW - 12f) / 2f;
-            int labelSize = Mathf.Max(14, baseFontSize - 5);
+            int labelSize = Mathf.Clamp(Mathf.FloorToInt(rowH - 9f), 10, Mathf.Max(14, baseFontSize - 5));
             for (int i = 0; i < NumFields.Length; i++)
             {
                 NumField f = NumFields[i];
-                int col = i / 8, row = i % 8;
+                int col = i / rows, row = i % rows;
                 var cell = new GameObject("数值_" + f.Label, typeof(RectTransform));
+                f.Cell = cell;
                 cell.transform.SetParent(parent, false);
                 float x = -innerW / 2f + col * (cellW + 12f);
                 float y = -(row * rowH) - 4f;
@@ -261,8 +267,8 @@ namespace TrickMole
                 Place(f.PlusBtn.GetComponent<RectTransform>(), new Vector2(0f, 1f), new Vector2(0f, 1f), new Vector2(24f, rowH - 8f), new Vector2(cellW - 28f, 0f));
             }
 
-            // 第 9 行：两个技能开关
-            float toggleY = -(8 * rowH) - 4f;
+            // 最后一行：两个技能开关
+            float toggleY = -(rows * rowH) - 4f;
             float toggleW = cellW;
             toggleBroadcast = NewButton(parent, "开关_广播", "", new Color(0.2f, 0.38f, 0.62f, 1f), new Vector2(toggleW, rowH - 8f),
                 () => FlipToggle(r => r.canBroadcast, (r, v) => r.canBroadcast = v));
@@ -277,7 +283,7 @@ namespace TrickMole
         private static void Adjust(NumField f, float delta)
         {
             RoleDef role = Sel;
-            if (role == null || !Editable) return;
+            if (role == null || !Editable || (f.NerdOnly && role.id != "nerd")) return;
             float v = f.Get(role) + delta;
             v = Mathf.Round(v * 100f) / 100f;
             f.Set(role, Mathf.Clamp(v, f.Min, f.Max));
@@ -376,11 +382,13 @@ namespace TrickMole
 
             foreach (NumField f in NumFields)
             {
+                bool available = role != null && (!f.NerdOnly || role.id == "nerd");
+                if (f.Cell != null && f.NerdOnly) f.Cell.SetActive(available);
                 float v = role != null ? f.Get(role) : 0f;
                 if (f.ValueText != null)
                     f.ValueText.text = f.Int ? v.ToString("0") : v.ToString("0.##");
-                if (f.MinusBtn != null) f.MinusBtn.interactable = editable && role != null;
-                if (f.PlusBtn != null) f.PlusBtn.interactable = editable && role != null;
+                if (f.MinusBtn != null) f.MinusBtn.interactable = editable && available;
+                if (f.PlusBtn != null) f.PlusBtn.interactable = editable && available;
             }
 
             if (toggleBroadcastLabel != null)
@@ -395,7 +403,7 @@ namespace TrickMole
                 noteText.text = (editable
                     ? "修改的是本机角色配置，改动下节课生效；联机时角色分配以房主配置为准。"
                     : "课程进行中，角色配置已锁定（课前或下课后可更改）。")
-                    + "\n本机配置文件：LocalLow/Configs/trickmole/trickmole.json（内置角色缺失自动补全）";
+                    + "\n本机配置文件：Mods/Config/worstclass.trickmole/trickmole.json";
             }
         }
 

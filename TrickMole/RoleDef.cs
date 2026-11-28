@@ -12,6 +12,8 @@ namespace TrickMole
     [Serializable]
     internal sealed class RoleDef
     {
+        internal const int MaxNerdRescueScore = 100;
+
         public string id = "mole";
         public string name = "混的入";
         public int count = 1;                             // 每局名额数（0 = 禁用该角色）
@@ -27,6 +29,7 @@ namespace TrickMole
         public float progressPenaltyFraction = 2f / 3f;   // 被挂柱时总体进度扣捣蛋累计的比例
         public float immunityIdleSeconds = 0f;            // >0 且 maxImmunityCharges>0：静心该时长获得一次"免老师攻击"
         public int maxImmunityCharges = 0;                // 免伤次数上限（0 = 无免伤能力）
+        public int nerdRescueScore = 10;                   // 仅书呆子：每次救援的固定分（0 = 关闭）
         public float speedBoostUnseen = 1f;               // 老师视线外移速倍率（0 = 不生效；旧配置缺字段 JsonUtility 读回 0）
         public float speedPenaltySeen = 1f;               // 老师视线内移速倍率（0 = 不生效）
         public float actionSpeedMultiplier = 1f;          // 进食/救人速度倍率：对应时长按此缩短（0 = 不生效）
@@ -169,8 +172,7 @@ namespace TrickMole
                     {
                         try
                         {
-                            RoleDef role = JsonUtility.FromJson<RoleDef>(json.Substring(objStart, i - objStart + 1));
-                            if (role != null) roles.Add(role);
+                            roles.Add(ParseRoleJson(json.Substring(objStart, i - objStart + 1)));
                         }
                         catch { } // 单个坏对象不拖累其余角色
                         objStart = -1;
@@ -178,6 +180,15 @@ namespace TrickMole
                 }
             }
             return roles;
+        }
+
+        internal static RoleDef ParseRoleJson(string json)
+        {
+            // 旧配置缺少救援奖励时继承默认值，显式写入 0 时仍然关闭奖励。
+            var role = new RoleDef();
+            JsonUtility.FromJsonOverwrite(json, role);
+            role.nerdRescueScore = Math.Max(0, Math.Min(RoleDef.MaxNerdRescueScore, role.nerdRescueScore));
+            return role;
         }
 
         // 旧配置（只有混的入）自动补上内置角色，并写回文件让玩家看得见可调项

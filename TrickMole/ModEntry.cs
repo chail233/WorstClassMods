@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Reflection;
+using System.Reflection.Emit;
 using FMOD;
 using FMOD.Studio;
 using FMODUnity;
@@ -36,6 +37,7 @@ namespace TrickMole
         public uint AudioEvent;     // 原版曲的 AudioEvents 枚举值；扩展曲填 0
         public string Hash;         // 扩展曲 SHA-256（原版曲为 null）
         public double Started;      // 统一播放起点（NetRuntime.SessionTime），扩展曲进度对齐用
+        public float Cooldown;      // Stop 时携带房主结算的冷却
     }
 
     /// <summary>Kind: 1=Request（仅 C2S，学生→老师推倒请求） 2=Apply（仅 S2C，服务端校验通过后广播）</summary>
@@ -47,17 +49,20 @@ namespace TrickMole
         public ulong TeacherUID;
     }
 
-    /// <summary>Kind: 1=Gained（免伤就绪） 2=Consumed（挡下一次老师攻击后消耗）</summary>
+    /// <summary>房主同步免伤层数和静心进度。Consumed 同时播放抵挡提示。</summary>
     public struct MoleImmunityMessage : NetworkMessage
     {
-        public const byte Gained = 1, Consumed = 2;
+        public const byte State = 1, Consumed = 2;
         public byte Kind;
         public ulong StudentUID;
+        public int Charges;
+        public float IdleSeconds;
     }
 
-    public struct NerdRescueScoreMessage : NetworkMessage
+    public struct MoleRoleScoreMessage : NetworkMessage
     {
-        public ulong RescuerUID;
+        public ulong StudentUID;
+        public float Amount; // 正值为固定救援奖励，负值为挂柱的团队扣分
     }
 
     public sealed class ModEntry : IMod
@@ -69,8 +74,7 @@ namespace TrickMole
         internal static readonly AudioEvents[] MusicPool = { AudioEvents.bgm_YuAi, AudioEvents.bgm_Hajimi1, AudioEvents.bgm_Hajimi2, AudioEvents.bgm_YuAids };
         private const string HarmonyId = "worstclass.trickmole";
         private const int ClassStateChangedMsgId = 301;
-        private const float NerdRescueScore = 10f;
-        private static ulong pendingRescueScoreUid;
+        private static ulong pendingRoleScoreUid;
 
         // 本局角色分配：uid → 角色（服务端由配置分配，客机经 MoleSelectMessage.AssignmentsJson 全量快照同步运行时副本）
         internal static readonly Dictionary<ulong, RoleDef> assigned = new Dictionary<ulong, RoleDef>();
@@ -78,16 +82,18 @@ namespace TrickMole
         internal static readonly Dictionary<ulong, float> progressByUid = new Dictionary<ulong, float>();
         // 推倒冷却（服务端 per-玩家，绝对截止时间）；version 单调递增供客户端丢弃过期消息
         private static readonly Dictionary<ulong, float> pushCooldownUntil = new Dictionary<ulong, float>();
-        // 免伤（书呆子类角色）：静心计时（秒）+ 免伤次数。各端按同一条计分事件流本地维护，
-        // 服务端在获得/消耗时广播，客机以此对齐
+        // 免伤次数由房主结算。客机只推进显示用的静心计时。
         private static readonly Dictionary<ulong, float> immunityIdle = new Dictionary<ulong, float>();
         private static readonly Dictionary<ulong, int> immunityCharges = new Dictionary<ulong, int>();
         internal static uint version;
         private static float nextRepublish;
-        private static bool registeredStateHook;
+        private static ModEntry stateListener;
 
         // 广播播放状态：服务端权威计时，各端本地播放表现；数值取自开始广播者的角色配置
-        internal static bool musicPlaying;
+        private static ulong broadcastUid;
+        internal static bool musicPlaying => broadcastUid != 0;
+        internal static bool IsBroadcastOwner(ulong uid) => musicPlaying && broadcastUid == uid;
+        private static bool awardingBroadcastScore;
         private static RoleDef broadcastRole;
         private static float musicGraceRemain;  // 服务端：起播宽限（不计分）
         private static float musicCooldownRemain; // 服务端：停止后冷却
@@ -122,7 +128,7 @@ namespace TrickMole
             return role != null && role.maxImmunityCharges > 0 && role.immunityIdleSeconds > 0f;
         }
 
-        // 本地玩家免伤次数 / 静心剩余（UI 用；各端本地维护，服务端获得与消耗时广播对齐）
+        // 本地玩家免伤次数 / 静心剩余（UI 用）
         internal static int MyImmunityCharges
         {
             get
@@ -203,7 +209,8 @@ namespace TrickMole
                 // 唯一计分入口：正向加分时按角色倍数缩放（混的入 ×2、书呆子 ×0.5，原方法照常执行）
                 harmony.Patch(
                     AccessTools.Method(typeof(ClassroomManager), "OnResponseTrickCountData"),
-                    prefix: new HarmonyMethod(typeof(ModEntry), "BeforeTrickCount"));
+                    prefix: new HarmonyMethod(typeof(ModEntry), nameof(BeforeTrickCount)) { priority = Priority.Last },
+                    transpiler: new HarmonyMethod(typeof(ModEntry), nameof(FilterContributionWrites)));
                 harmony.Patch(
                     AccessTools.Method(typeof(SkillMessageHandler), "ReleaseStudentOnServer"),
                     postfix: new HarmonyMethod(typeof(ModEntry), "AfterStudentRescue"));
@@ -222,6 +229,12 @@ namespace TrickMole
                 harmony.Patch(
                     AccessTools.Method(typeof(SkillMessageHandler), "OnUseSkillMessageRequest"),
                     prefix: new HarmonyMethod(typeof(ModEntry), "BeforeUseSkillRequest"));
+                harmony.Patch(
+                    AccessTools.Method(typeof(SkillMessageHandler), nameof(SkillMessageHandler.OnUseSkillMessageResponse)),
+                    postfix: new HarmonyMethod(typeof(ModEntry), nameof(AfterUseSkillResponse)));
+                harmony.Patch(
+                    AccessTools.Method(typeof(UnitMessageHandler), "ConfirmChalkImpact"),
+                    transpiler: new HarmonyMethod(typeof(ModEntry), nameof(FilterConfirmedChalkTarget)));
                 harmony.Patch(
                     AccessTools.Method(typeof(StudentStunComponent), "GetStun"),
                     prefix: new HarmonyMethod(typeof(ModEntry), "BeforeStudentStun"));
@@ -249,15 +262,23 @@ namespace TrickMole
                 Reader<MolePushMessage>.read = MolePump.ReadPush;
                 Writer<MoleImmunityMessage>.write = MolePump.WriteImmunity;
                 Reader<MoleImmunityMessage>.read = MolePump.ReadImmunity;
-                Writer<NerdRescueScoreMessage>.write = (writer, message) => writer.WriteULong(message.RescuerUID);
-                Reader<NerdRescueScoreMessage>.read = reader => new NerdRescueScoreMessage { RescuerUID = reader.ReadULong() };
+                Writer<MoleRoleScoreMessage>.write = (writer, message) =>
+                {
+                    writer.WriteULong(message.StudentUID);
+                    writer.WriteFloat(message.Amount);
+                };
+                Reader<MoleRoleScoreMessage>.read = reader => new MoleRoleScoreMessage
+                {
+                    StudentUID = reader.ReadULong(),
+                    Amount = reader.ReadFloat()
+                };
                 AthleteSprint.RegisterSerializers();
                 RegisterClient();
                 RegisterServer();
 
                 // 课堂状态变化：进入 Prepare 清空上局选择（轮询会重新选人），下课后通知全员清除显示
                 MsgCenter.Register<EClassroomState>(ClassStateChangedMsgId, OnClassStateChanged);
-                registeredStateHook = true;
+                stateListener = this;
 
                 var pump = new GameObject("课堂角色提示");
                 UnityEngine.Object.DontDestroyOnLoad(pump);
@@ -266,6 +287,7 @@ namespace TrickMole
             catch
             {
                 harmony.UnpatchAll(HarmonyId);
+                Cleanup();
                 throw;
             }
             Log("[状态] 课堂角色 Mod 已加载：" + RoleConfig.Roles.Count + " 种角色（" + string.Join("、", RoleConfig.Roles.ConvertAll(r => r.name)) + "）；在游戏设置-课堂角色页配置角色");
@@ -277,19 +299,45 @@ namespace TrickMole
         {
             if (count <= 0f) return;
             // 固定救援奖励只跳过这一次倍率，仍计入累计并重置免伤计时。
-            bool isRescueReward = pendingRescueScoreUid != 0 && pendingRescueScoreUid == uid;
-            if (isRescueReward) pendingRescueScoreUid = 0;
+            bool isRescueReward = pendingRoleScoreUid != 0 && pendingRoleScoreUid == uid;
+            if (isRescueReward) pendingRoleScoreUid = 0;
             if (assigned.TryGetValue(uid, out RoleDef role))
             {
                 if (!isRescueReward) count *= role.trickMultiplier;
                 progressByUid[uid] = (progressByUid.TryGetValue(uid, out float v) ? v : 0f) + count; // 记录实际计入总进度的量
                 // 捣蛋即失去免伤并重新静心（各端从同一计分入口执行，状态天然同步）
-                if (RoleHasImmunity(role))
+                if (count > 0f && RoleHasImmunity(role)) ResetImmunity(uid);
+            }
+        }
+
+        private static IEnumerable<CodeInstruction> FilterContributionWrites(IEnumerable<CodeInstruction> instructions)
+        {
+            var original = AccessTools.Method(typeof(ExtendMethod), nameof(ExtendMethod.SetKeyValue));
+            var replacement = AccessTools.Method(typeof(ModEntry), nameof(SetPlayerContribution));
+            var codes = new List<CodeInstruction>(instructions);
+            int writes = 0;
+            foreach (CodeInstruction instruction in codes)
+            {
+                if (instruction.operand is MethodInfo method && method.IsGenericMethod &&
+                    method.GetGenericMethodDefinition() == original)
                 {
-                    immunityIdle[uid] = 0f;
-                    immunityCharges[uid] = 0;
+                    instruction.operand = replacement;
+                    writes++;
                 }
             }
+            if (writes != 2) throw new InvalidOperationException("无法定位课堂个人贡献分写入");
+            return codes;
+        }
+
+        private static void SetPlayerContribution(Dictionary<ulong, float> scores, ulong uid, float score)
+        {
+            if (pendingRoleScoreUid != 0 && pendingRoleScoreUid == uid)
+            {
+                // 团队扣分仍走原生的进度更新、机制刷新和通知。
+                pendingRoleScoreUid = 0;
+                return;
+            }
+            scores.SetKeyValue(uid, score);
         }
 
         // 原生方法只在罚站柱上的学生已成功释放时返回 true，手动和无人机救援共用。
@@ -303,16 +351,24 @@ namespace TrickMole
             Unit rescuer = UnitManager.Instance.GetUnitByUID(rescuerUID);
             if (rescuer == null || !rescuer.isPlayer || !rescuer.IsStudent) return;
 
-            RoomManager.Instance.BroadcastToAllExceptHost(new NerdRescueScoreMessage { RescuerUID = rescuerUID });
-            ApplyNerdRescueScore(rescuerUID);
+            PublishRoleScore(rescuerUID, role.nerdRescueScore);
         }
 
-        private static void ApplyNerdRescueScore(ulong uid)
+        private static void PublishRoleScore(ulong uid, float amount)
+        {
+            if (amount == 0f || float.IsNaN(amount) || float.IsInfinity(amount)) return;
+            var message = new MoleRoleScoreMessage { StudentUID = uid, Amount = amount };
+            RoomManager.Instance.BroadcastToAllExceptHost(message);
+            ApplyRoleScore(message);
+        }
+
+        private static void ApplyRoleScore(MoleRoleScoreMessage message)
         {
             if (!ClassroomManager.IsSingletonActive() || !UnitManager.IsSingletonActive()) return;
-            pendingRescueScoreUid = uid;
-            try { ClassroomManager.Instance.OnResponseTrickCountData(uid, NerdRescueScore); }
-            finally { pendingRescueScoreUid = 0; }
+            ulong previous = pendingRoleScoreUid;
+            pendingRoleScoreUid = message.StudentUID;
+            try { ClassroomManager.Instance.OnResponseTrickCountData(message.StudentUID, message.Amount); }
+            finally { pendingRoleScoreUid = previous; }
         }
 
         // ===== 挂柱惩罚（对所有有捣蛋累计的角色生效） =====
@@ -323,14 +379,19 @@ namespace TrickMole
             return unit != null && unit.isActived && unit.CurState() == (int)EUnitFsmStateType.StudentPunished;
         }
 
+        private static bool CanActAsStudent(Unit student)
+        {
+            return student != null && student.isActived && student.IsStudent && !student.IsDead
+                && student.CurState() != (int)EUnitFsmStateType.StudentBeCatched && !IsPunished(student);
+        }
+
         // PunishPillarComponent.OnResponseBindStudent 是绑定真正生效的点（版本校验通过才调用，
         // 全项目唯一调用处是服务端的绑定确认链路），同一绑定事件只会执行一次
         public static void AfterBindToPillar(Unit student)
         {
             if (student == null || student.UID == 0) return;
             // 被老师制服：免伤一并作废，之后从静心重新积攒
-            immunityIdle.Remove(student.UID);
-            immunityCharges.Remove(student.UID);
+            ResetImmunity(student.UID);
             if (!NetRuntime.IsServer)
             {
                 // 客机：角色扮演者被挂 → 本地记录同步归零（扣分本身由服务端经计分广播同步）
@@ -344,22 +405,14 @@ namespace TrickMole
         private static void PunishMole(ulong uid)
         {
             if (!ClassroomManager.IsSingletonActive() || !RoomManager.IsSingletonActive()) return;
-            StopMusicServer(); // 挂柱罚站，广播立刻停
+            if (IsBroadcastOwner(uid)) StopMusicServer();
             // 总体进度扣该角色捣蛋累计的 2/3，记录归零（个人贡献分不动）
             if (!assigned.TryGetValue(uid, out RoleDef role)) return;
             float deduct = (progressByUid.TryGetValue(uid, out float progress) ? progress : 0f) * role.progressPenaltyFraction;
             progressByUid[uid] = 0f;
             if (deduct <= 0f) return;
-            var response = default(TrickCountChangeMessageResponse_S2C);
-            response.unitUID = uid;
-            response.changedCount = 0f - deduct;
-            response.playgroundMusic = false;
-            // 照游戏自己的 PublishTrickCountChange 模式：广播客机 + 服务端本机应用（UI 同步跳字）
-            if (!ClassroomManager.Instance.DebugFreezeTrickCount)
-            {
-                RoomManager.Instance.BroadcastToAllExceptHost(response);
-                RoomManager.Instance.GetClassroomMessageHandler().OnTrickCountChangeMessageResponse(response);
-            }
+            if (ClassroomManager.Instance.DebugFreezeTrickCount) return;
+            PublishRoleScore(uid, -deduct);
             Log("[状态] " + role.name + "被挂上罚站柱，总体进度 -" + deduct.ToString("0.#") + "（捣蛋累计的 " + (role.progressPenaltyFraction * 100f).ToString("0") + "%）");
         }
 
@@ -396,11 +449,8 @@ namespace TrickMole
             catch { /* 软依赖：静默 */ }
         }
 
-        // 混的入广播期间，广播柱的音乐计分只算一路：非广播者的加分一律跳过
-        public static bool BeforeAwardMusicScore(ulong studentUID)
-        {
-            return !(musicPlaying && studentUID != localPlayingUID);
-        }
+        // 混的入广播期间，只允许随身广播自己的计分调用。
+        public static bool BeforeAwardMusicScore() => !musicPlaying || awardingBroadcastScore;
 
         // ===== 角色分配（仅服务端）：名额洗牌后逐名额随机填充 =====
 
@@ -467,6 +517,8 @@ namespace TrickMole
             }
             RoomManager.Instance.BroadcastToAllExceptHost(
                 new MoleSelectMessage { Version = version, Uids = uids.ToArray(), RoleJsons = roleJsons.ToArray() }, 0);
+            foreach (var pair in assigned)
+                if (RoleHasImmunity(pair.Value)) BroadcastImmunity(MoleImmunityMessage.State, pair.Key);
             // 诊断：条数变化必打，稳定重广播每 60 秒打一次；回读=用与客机同一套 JsonUtility 解析首条角色，失败即客机也必然失败
             if (uids.Count != lastBroadcastCount || Time.unscaledTime >= nextBroadcastLog)
             {
@@ -477,7 +529,7 @@ namespace TrickMole
                 {
                     try
                     {
-                        RoleDef check = JsonUtility.FromJson<RoleDef>(roleJsons[0]);
+                        RoleDef check = RoleConfig.ParseRoleJson(roleJsons[0]);
                         roundtrip = check != null ? "OK(id=" + check.id + ")" : "null";
                     }
                     catch (Exception e) { roundtrip = "抛异常:" + e.Message; }
@@ -520,6 +572,7 @@ namespace TrickMole
             sb.Append(",\"progressPenaltyFraction\":").Append(JsonFloat(role.progressPenaltyFraction));
             sb.Append(",\"immunityIdleSeconds\":").Append(JsonFloat(role.immunityIdleSeconds));
             sb.Append(",\"maxImmunityCharges\":").Append(role.maxImmunityCharges);
+            sb.Append(",\"nerdRescueScore\":").Append(role.nerdRescueScore);
             sb.Append(",\"speedBoostUnseen\":").Append(JsonFloat(role.speedBoostUnseen));
             sb.Append(",\"speedPenaltySeen\":").Append(JsonFloat(role.speedPenaltySeen));
             sb.Append(",\"actionSpeedMultiplier\":").Append(JsonFloat(role.actionSpeedMultiplier));
@@ -560,7 +613,7 @@ namespace TrickMole
             return sb.ToString();
         }
 
-        private static void OnClassStateChanged(EClassroomState state)
+        private void OnClassStateChanged(EClassroomState state)
         {
             if (state != EClassroomState.Classing) AthleteSprint.Reset();
             // 每节课开始重选；下课/课前清空并通知全员撤掉显示
@@ -601,28 +654,22 @@ namespace TrickMole
         // 服务端：处理播放请求（Start=开始，StopRequest=手动停止）；请求者必须是带广播技能的角色
         private static void OnServerMusic(NetworkConnectionToClient connection, MoleMusicMessage message)
         {
-            if (!NetRuntime.IsServer) return;
+            if (!NetRuntime.IsServer || !UnitManager.IsSingletonActive() || !RoomManager.IsSingletonActive()) return;
             ulong senderUID = connection == null || connection == NetworkServer.localConnection
                 ? MonoSingletonT<UnitManager>.Instance.localPlayerUID
                 : RoomManager.Instance.GetPlayerUIDByConnection(connection);
-            if (moleUIDIsEmpty() || !assigned.TryGetValue(senderUID, out RoleDef role) || !role.canBroadcast) return;
+            if (!assigned.TryGetValue(senderUID, out RoleDef role) || !role.canBroadcast) return;
             if (!ClassroomManager.IsSingletonActive() || ClassroomManager.Instance.curState != EClassroomState.Classing) return;
-            if (!UnitManager.IsSingletonActive()) return;
-            if (IsPunished(UnitManager.Instance.GetUnitByUID(senderUID))) return; // 被挂柱禁用技能
+            if (!CanActAsStudent(UnitManager.Instance.GetUnitByUID(senderUID))) return;
             if (message.Kind == MoleMusicMessage.Start)
             {
                 if (musicPlaying || musicCooldownRemain > 0f) return;
                 StartMusicServer(senderUID, role);
             }
-            else if (message.Kind == MoleMusicMessage.StopRequest)
+            else if (message.Kind == MoleMusicMessage.StopRequest && IsBroadcastOwner(senderUID))
             {
                 StopMusicServer();
             }
-        }
-
-        private static bool moleUIDIsEmpty()
-        {
-            return assigned.Count == 0;
         }
 
         private static void StartMusicServer(ulong playerUID, RoleDef role)
@@ -643,7 +690,7 @@ namespace TrickMole
                 if (hash != null && PmBridge.FindLocalByHash(hash) != null) pickHash = hash;
                 else pickAudio = MusicPool[0];
             }
-            musicPlaying = true;
+            broadcastUid = playerUID;
             broadcastRole = role;
             musicGraceRemain = role.scoreGraceSeconds;
             musicCooldownRemain = 0f;
@@ -658,9 +705,10 @@ namespace TrickMole
         private static void StopMusicServer()
         {
             if (!musicPlaying) return;
-            musicPlaying = false;
             musicCooldownRemain = broadcastRole != null ? broadcastRole.musicCooldownSeconds : 20f;
-            var broadcast = new MoleMusicMessage { Kind = MoleMusicMessage.Stop, UnitUID = 0, AudioEvent = 0 };
+            var broadcast = new MoleMusicMessage { Kind = MoleMusicMessage.Stop, UnitUID = broadcastUid, Cooldown = musicCooldownRemain };
+            broadcastUid = 0;
+            broadcastRole = null;
             if (RoomManager.IsSingletonActive() && NetworkServer.active) RoomManager.Instance.BroadcastToAllExceptHost(broadcast, 0);
             StopMusicLocal();
             Log("[状态] 广播结束，冷却 " + musicCooldownRemain.ToString("0.#") + " 秒");
@@ -674,19 +722,26 @@ namespace TrickMole
                 if (musicCooldownRemain > 0f) musicCooldownRemain = Math.Max(0f, musicCooldownRemain - dt);
                 return;
             }
+            if (!UnitManager.IsSingletonActive() || !CanActAsStudent(UnitManager.Instance.GetUnitByUID(broadcastUid)))
+            {
+                StopMusicServer();
+                return;
+            }
             if (musicGraceRemain > 0f)
             {
                 musicGraceRemain = Math.Max(0f, musicGraceRemain - dt);
                 return;
             }
-            if (!ClassroomManager.IsSingletonActive() || ClassroomManager.Instance.curState != EClassroomState.Classing || localPlayingUID == 0) return;
+            if (!ClassroomManager.IsSingletonActive() || ClassroomManager.Instance.curState != EClassroomState.Classing) return;
             trickElapsed += dt;
             float interval = ConfigManager.GameSetting.PlaygroundMusicScoreTickInterval;
             if (float.IsNaN(interval) || float.IsInfinity(interval) || interval < 0.05f) interval = 1f;
             if (trickElapsed >= interval)
             {
                 trickElapsed %= interval;
-                RoomManager.Instance.GetClassroomMessageHandler().AwardPlaygroundMusicScore(localPlayingUID);
+                awardingBroadcastScore = true;
+                try { RoomManager.Instance.GetClassroomMessageHandler().AwardPlaygroundMusicScore(broadcastUid); }
+                finally { awardingBroadcastScore = false; }
             }
         }
 
@@ -808,9 +863,7 @@ namespace TrickMole
 
         private static void NotifyPlaybackFinished()
         {
-            if (!musicPlaying) return;
-            if (NetRuntime.IsServer) StopMusicServer();
-            else if (RoomManager.IsSingletonActive()) RoomManager.Instance.SendToServer(new MoleMusicMessage { Kind = MoleMusicMessage.StopRequest });
+            if (musicPlaying && NetRuntime.IsServer) StopMusicServer();
         }
 
         private static void StopMusicLocal()
@@ -838,14 +891,14 @@ namespace TrickMole
             if (NetworkServer.active) return;
             if (message.Kind == MoleMusicMessage.Start)
             {
-                musicPlaying = true;
+                broadcastUid = message.UnitUID;
+                clientCooldownRemain = 0f;
                 StartLocalPlayback(message.UnitUID, (AudioEvents)message.AudioEvent, message.Hash, message.Started);
             }
-            else
+            else if (message.Kind == MoleMusicMessage.Stop)
             {
-                musicPlaying = false;
-                clientCooldownRemain = assigned.TryGetValue(message.UnitUID, out RoleDef role)
-                    ? role.musicCooldownSeconds : 20f;
+                broadcastUid = 0;
+                clientCooldownRemain = Mathf.Max(0f, message.Cooldown);
                 StopMusicLocal();
             }
         }
@@ -855,19 +908,17 @@ namespace TrickMole
         // 服务端：校验推倒请求（身份/角色技能/状态/冷却/目标合法/距离/背后）
         private static void OnServerPush(NetworkConnectionToClient connection, MolePushMessage message)
         {
-            if (!NetRuntime.IsServer || message.Kind != MolePushMessage.Request) return;
+            if (!NetRuntime.IsServer || message.Kind != MolePushMessage.Request ||
+                !UnitManager.IsSingletonActive() || !RoomManager.IsSingletonActive()) return;
             ulong senderUID = connection == null || connection == NetworkServer.localConnection
                 ? MonoSingletonT<UnitManager>.Instance.localPlayerUID
                 : RoomManager.Instance.GetPlayerUIDByConnection(connection);
             if (!assigned.TryGetValue(senderUID, out RoleDef role) || !role.canPush) return;
             if (!ClassroomManager.IsSingletonActive() || ClassroomManager.Instance.curState != EClassroomState.Classing) return;
             if (pushCooldownUntil.TryGetValue(senderUID, out float until) && Time.unscaledTime < until) return;
-            if (!UnitManager.IsSingletonActive()) return;
             Unit student = UnitManager.Instance.GetUnitByUID(senderUID);
             Unit teacher = UnitManager.Instance.GetUnitByUID(message.TeacherUID);
-            if (student == null || !student.isActived || teacher == null || !teacher.isActived) return;
-            if (IsPunished(student)) return; // 被挂柱禁用技能
-            if (!teacher.IsTeacher || teacher.IsDead || teacher.IsStun) return;
+            if (!CanActAsStudent(student) || !CanPushTeacher(teacher)) return;
             if (!IsBehindAndClose(student, teacher, role)) return;
 
             pushCooldownUntil[senderUID] = Time.unscaledTime + role.pushCooldownSeconds;
@@ -877,15 +928,15 @@ namespace TrickMole
             Log("[状态] " + role.name + "从背后推倒了老师");
         }
 
-        // 背后且近距离：学生位于老师身后约 110° 扇区内且距离 ≤ 角色配置的触发距离
+        // 距离按空间距离校验，背后扇区按水平朝向计算。
         private static bool IsBehindAndClose(Unit student, Unit teacher, RoleDef role)
         {
             // 模型未绑定的过渡帧（NPC 老师异步加载等）连 transform 都没有，位置/朝向都不可信
             Transform teacherRoot = teacher.transform;
             if (teacherRoot == null || student.transform == null) return false;
             Vector3 toStudent = student.Position - teacher.Position;
+            if (toStudent.sqrMagnitude > role.pushRange * role.pushRange) return false;
             toStudent.y = 0f;
-            if (toStudent.magnitude > role.pushRange) return false;
             Vector3 fwd = teacherRoot.forward;
             fwd.y = 0f;
             if (fwd.sqrMagnitude < 0.0001f) return true; // 朝向缺失时不额外限制
@@ -895,17 +946,25 @@ namespace TrickMole
         // 找本地玩家身后最近的老师（按键预判定与 UI 提示共用，服务端会再完整校验）
         internal static bool HasPushTarget() => FindPushTarget() != null;
 
+        private static bool CanPushTeacher(Unit teacher)
+        {
+            return teacher != null && teacher.isActived && teacher.IsTeacher && !teacher.IsDead
+                && !teacher.IsStun && teacher.GetComponent<TeacherStunComponent>() != null;
+        }
+
         private static Unit FindPushTarget()
         {
             if (!UnitManager.IsSingletonActive() || !ClassroomManager.IsSingletonActive()) return null;
             Unit self = UnitManager.Instance.GetUnitByUID(UnitManager.Instance.localPlayerUID);
-            if (self == null || !self.isActived || IsPunished(self)) return null; // 被挂柱禁用技能（按键提示也随之隐藏）
+            if (!CanActAsStudent(self)) return null;
             if (!assigned.TryGetValue(self.UID, out RoleDef role) || !role.canPush) return null;
             Unit best = null;
-            float bestDist = role.pushRange;
-            foreach (var unit in UnitManager.Instance.playerList)
+            float bestDist = float.PositiveInfinity;
+            var units = UnitManager.Instance.unitsDict;
+            if (units == null) return null;
+            foreach (var unit in units.Values)
             {
-                if (unit == null || !unit.isActived || !unit.IsTeacher || unit.IsDead || unit.IsStun) continue;
+                if (!CanPushTeacher(unit)) continue;
                 if (!IsBehindAndClose(self, unit, role)) continue;
                 float dist = Vector3.Distance(self.Position, unit.Position);
                 if (dist < bestDist) { bestDist = dist; best = unit; }
@@ -950,45 +1009,42 @@ namespace TrickMole
             if (keyboard == null || !keyboard.GetKeyDown(PushKey)) return;
             Unit target = FindPushTarget();
             if (target == null) return;
-            if (NetRuntime.IsServer)
-            {
-                pushCooldownUntil[self] = Time.unscaledTime + role.pushCooldownSeconds;
-                var broadcast = new MolePushMessage { Kind = MolePushMessage.Apply, StudentUID = self, TeacherUID = target.UID };
-                if (RoomManager.IsSingletonActive() && NetworkServer.active) RoomManager.Instance.BroadcastToAllExceptHost(broadcast, 0);
-                PushApplyLocal(target.UID, role);
-                Log("[状态] " + role.name + "从背后推倒了老师");
-            }
-            else
-            {
-                RoomManager.Instance.SendToServer(new MolePushMessage { Kind = MolePushMessage.Request, TeacherUID = target.UID });
-            }
+            var request = new MolePushMessage { Kind = MolePushMessage.Request, TeacherUID = target.UID };
+            if (NetRuntime.IsServer) OnServerPush(null, request);
+            else if (RoomManager.IsSingletonActive()) RoomManager.Instance.SendToServer(request);
         }
 
         // ===== 免伤（书呆子类角色）：静心一段时间获得一次"免疫老师攻击" =====
 
-        // 各端本地推进静心计时；服务端负责消费，获得/消耗都靠广播对齐
         private static void TickImmunity(float dt)
         {
-            if (assigned.Count == 0) return;
+            if (assigned.Count == 0 || !UnitManager.IsSingletonActive()) return;
             if (!ClassroomManager.IsSingletonActive() || ClassroomManager.Instance.curState != EClassroomState.Classing) return;
+            bool isServer = NetRuntime.IsServer;
             foreach (var pair in assigned)
             {
                 RoleDef role = pair.Value;
                 if (!RoleHasImmunity(role)) continue;
                 ulong uid = pair.Key;
-                int cap = Mathf.Max(1, role.maxImmunityCharges);
+                if (!CanActAsStudent(UnitManager.Instance.GetUnitByUID(uid))) continue;
                 int charges = immunityCharges.TryGetValue(uid, out int c) ? c : 0;
-                if (charges >= cap) continue;
+                if (charges >= role.maxImmunityCharges) continue;
                 float idle = (immunityIdle.TryGetValue(uid, out float v) ? v : 0f) + dt;
-                if (idle < role.immunityIdleSeconds)
+                if (!isServer || idle < role.immunityIdleSeconds)
                 {
-                    immunityIdle[uid] = idle;
+                    immunityIdle[uid] = Mathf.Min(idle, role.immunityIdleSeconds);
                     continue;
                 }
                 immunityIdle[uid] = 0f;
                 immunityCharges[uid] = charges + 1;
-                if (NetRuntime.IsServer) BroadcastImmunity(MoleImmunityMessage.Gained, uid);
+                BroadcastImmunity(MoleImmunityMessage.State, uid);
             }
+        }
+
+        private static void ResetImmunity(ulong uid)
+        {
+            immunityIdle.Remove(uid);
+            immunityCharges.Remove(uid);
         }
 
         // 服务端：消耗一次免伤；返回 true 表示调用方应拦下这次老师攻击
@@ -998,33 +1054,41 @@ namespace TrickMole
             if (!assigned.TryGetValue(studentUID, out RoleDef role) || !RoleHasImmunity(role)) return false;
             int charges = immunityCharges.TryGetValue(studentUID, out int c) ? c : 0;
             if (charges <= 0) return false;
+            if (!ClassroomManager.IsSingletonActive() || ClassroomManager.Instance.curState != EClassroomState.Classing ||
+                !UnitManager.IsSingletonActive() || !CanActAsStudent(UnitManager.Instance.GetUnitByUID(studentUID))) return false;
             immunityCharges[studentUID] = charges - 1;
             immunityIdle[studentUID] = 0f;
             BroadcastImmunity(MoleImmunityMessage.Consumed, studentUID);
+            NotifyImmunityConsumed();
             Log("[状态] " + role.name + "免疫了一次老师攻击（剩余免伤 " + (charges - 1) + " 次）");
             return true;
         }
 
         private static void BroadcastImmunity(byte kind, ulong uid)
         {
-            var message = new MoleImmunityMessage { Kind = kind, StudentUID = uid };
             if (RoomManager.IsSingletonActive() && NetworkServer.active)
-                RoomManager.Instance.BroadcastToAllExceptHost(message, 0);
-            ApplyImmunity(message);
+                RoomManager.Instance.BroadcastToAllExceptHost(new MoleImmunityMessage
+                {
+                    Kind = kind,
+                    StudentUID = uid,
+                    Charges = immunityCharges.TryGetValue(uid, out int charges) ? charges : 0,
+                    IdleSeconds = immunityIdle.TryGetValue(uid, out float idle) ? idle : 0f
+                });
         }
 
         private static void ApplyImmunity(MoleImmunityMessage message)
         {
             ulong uid = message.StudentUID;
-            if (message.Kind == MoleImmunityMessage.Gained)
+            if (assigned.TryGetValue(uid, out RoleDef role) && RoleHasImmunity(role))
             {
-                if (assigned.TryGetValue(uid, out RoleDef role) && RoleHasImmunity(role))
-                    immunityCharges[uid] = Mathf.Max(1, role.maxImmunityCharges);
-                immunityIdle[uid] = 0f;
-                return;
+                immunityCharges[uid] = Mathf.Clamp(message.Charges, 0, role.maxImmunityCharges);
+                immunityIdle[uid] = Mathf.Clamp(message.IdleSeconds, 0f, role.immunityIdleSeconds);
             }
-            immunityCharges[uid] = 0;
-            immunityIdle[uid] = 0f;
+            if (message.Kind == MoleImmunityMessage.Consumed) NotifyImmunityConsumed();
+        }
+
+        private static void NotifyImmunityConsumed()
+        {
             if (!MonoSingletonT<GameNotifyManager>.IsSingletonActive()) return;
             MonoSingletonT<GameNotifyManager>.Instance.ShowCommonNotify("好学生下手要轻点啊！", null, 3f);
         }
@@ -1039,18 +1103,54 @@ namespace TrickMole
             return !TryConsumeImmunity(request.targetUID);
         }
 
+        public static void AfterUseSkillResponse(UseSkillMessageResponse_S2C response)
+        {
+            if (response.skillID != 3 || !UnitManager.IsSingletonActive()) return;
+            Unit student = UnitManager.Instance.GetUnitByUID(response.targetUID);
+            if (student?.GetComponent<BeCatchedComponent>()?.catcher?.UID == response.userUID)
+                ResetImmunity(response.targetUID);
+        }
+
         // 复刻原方法的关键校验，避免伪造请求白吃掉书呆子的免伤
         private static bool IsValidCatch(ulong teacherUID, ulong studentUID)
         {
             if (!UnitManager.IsSingletonActive()) return false;
             Unit teacher = UnitManager.Instance.GetUnitByUID(teacherUID);
             Unit student = UnitManager.Instance.GetUnitByUID(studentUID);
-            return teacher != null && student != null && teacher != student
-                && teacher.isActived && student.isActived && teacher.IsTeacher && student.IsStudent
-                && !teacher.IsDead && !student.IsDead;
+            if (teacher == null || student == null || teacher == student || !teacher.isActived || !student.isActived
+                || !teacher.IsTeacher || !student.IsStudent || teacher.IsDead || teacher.IsStun || student.IsDead) return false;
+            var catcher = teacher.GetComponent<CatchComponent>();
+            var caught = student.GetComponent<BeCatchedComponent>();
+            return catcher != null && catcher.catchedUnit == null && catcher.catchedUnitUID == 0
+                && caught != null && caught.catcher == null && !caught.IsNpcShield;
         }
 
-        // 粉笔/剑气/橡皮擦：房主端直接结算时走 GetStun（香蕉皮滑倒不属于老师攻击）
+        // 新版粉笔命中在原生校验后写入 UnitUID，再把同一份确认消息用于房主和客机。
+        private static IEnumerable<CodeInstruction> FilterConfirmedChalkTarget(IEnumerable<CodeInstruction> instructions)
+        {
+            var target = AccessTools.Field(typeof(ChalkHitConfirmed_S2C), nameof(ChalkHitConfirmed_S2C.UnitUID));
+            var filter = AccessTools.Method(typeof(ModEntry), nameof(ProtectChalkTarget));
+            int writes = 0;
+            foreach (CodeInstruction instruction in instructions)
+            {
+                if (instruction.opcode == OpCodes.Stfld && Equals(instruction.operand, target))
+                {
+                    // 原指令上的跳转标记随调用一起保留。
+                    instruction.opcode = OpCodes.Call;
+                    instruction.operand = filter;
+                    yield return instruction;
+                    yield return new CodeInstruction(OpCodes.Stfld, target);
+                    writes++;
+                    continue;
+                }
+                yield return instruction;
+            }
+            if (writes != 1) throw new InvalidOperationException("无法定位粉笔命中确认目标");
+        }
+
+        private static ulong ProtectChalkTarget(ulong uid) => uid != 0 && TryConsumeImmunity(uid) ? 0UL : uid;
+
+        // 剑气和橡皮擦走 GetStun（香蕉皮滑倒不属于老师攻击）。
         public static bool BeforeStudentStun(StudentStunComponent __instance, EStunType stunType)
         {
             if (!NetRuntime.IsServer || stunType == EStunType.Banana) return true;
@@ -1196,9 +1296,9 @@ namespace TrickMole
             NetworkClient.RegisterHandler<MoleMusicMessage>(OnClientMusic, true);
             NetworkClient.RegisterHandler<MolePushMessage>(OnClientPush, true);
             NetworkClient.RegisterHandler<MoleImmunityMessage>(OnClientImmunity, true);
-            NetworkClient.RegisterHandler<NerdRescueScoreMessage>(message =>
+            NetworkClient.RegisterHandler<MoleRoleScoreMessage>(message =>
             {
-                if (!NetworkServer.active) ApplyNerdRescueScore(message.RescuerUID);
+                if (!NetworkServer.active) ApplyRoleScore(message);
             }, true);
             AthleteSprint.RegisterClient();
         }
@@ -1263,7 +1363,7 @@ namespace TrickMole
             try
             {
                 if (string.IsNullOrEmpty(json)) return null;
-                RoleDef role = JsonUtility.FromJson<RoleDef>(json);
+                RoleDef role = RoleConfig.ParseRoleJson(json);
                 if (role == null && json != lastBadRolePrefix)
                 {
                     lastBadRolePrefix = json;
@@ -1347,26 +1447,17 @@ namespace TrickMole
                 AthleteSprint.Request(player);
                 return;
             }
-            if (NetRuntime.IsServer)
-            {
-                if (musicPlaying) StopMusicServer();
-                else if (musicCooldownRemain <= 0f) StartMusicServer(self, role);
-            }
-            else if (musicPlaying)
-            {
-                RoomManager.Instance.SendToServer(new MoleMusicMessage { Kind = MoleMusicMessage.StopRequest });
-            }
-            else if (clientCooldownRemain <= 0f)
-            {
-                RoomManager.Instance.SendToServer(new MoleMusicMessage { Kind = MoleMusicMessage.Start });
-            }
+            if (!CanActAsStudent(player) || (musicPlaying ? !IsBroadcastOwner(self) : ClientCooldownRemain > 0f)) return;
+            var message = new MoleMusicMessage { Kind = musicPlaying ? MoleMusicMessage.StopRequest : MoleMusicMessage.Start };
+            if (NetRuntime.IsServer) OnServerMusic(null, message);
+            else if (RoomManager.IsSingletonActive()) RoomManager.Instance.SendToServer(message);
         }
 
         internal static void Cleanup()
         {
             AthleteSprint.Reset();
-            if (registeredStateHook) MsgCenter.UnRegister(ClassStateChangedMsgId);
-            registeredStateHook = false;
+            if (stateListener != null) MsgCenter.UnRegister(ClassStateChangedMsgId, stateListener);
+            stateListener = null;
         }
     }
 }
