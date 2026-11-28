@@ -23,10 +23,11 @@ namespace BioChem
             if (!ModEntry.enabled || !NetRuntime.IsServer || __instance.curState != EClassroomState.BeforeClass) return true;
 
             Reset();
-            __result = false;
             var room = RoomManager.Instance.CurrentRoom;
-            if (room == null || room.PlayerLimit < 2 || players == null || players.Count < 2) return false;
+            // 只有能分出两个阵营时才接管。单人开课由游戏和其它 Mod 的补丁处理。
+            if (room == null || room.PlayerLimit < 2 || players == null || players.Count < 2) return true;
 
+            __result = false;
             // 先统一成学生模型，倒计时结束前无需选人或同步教师身份。
             var handler = RoomManager.Instance.GetRoomMessageHandler();
             foreach (Unit player in players)
