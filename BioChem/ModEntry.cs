@@ -2235,7 +2235,11 @@ namespace BioChem
 
         private static void ClearRoundState(bool keepDamageScores = false)
         {
-            if (!keepDamageScores) BioChemDamageScore.Reset();
+            if (!keepDamageScores)
+            {
+                BioChemDamageScore.Reset();
+                HunterFeedback.Reset();
+            }
             initialInfectionApplied = false;
             TeacherAura.Clear();
             infected.Clear();
