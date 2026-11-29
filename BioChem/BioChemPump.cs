@@ -39,9 +39,11 @@ namespace BioChem
             }
             if (ModEntry.enabled)
             {
+                HeavyGuns.DrawScope();
                 HunterFeedback.DrawOverlay(); // 猎刀命中标记/伤害浮字（攻击者本机，空状态零开销早退）
                 BioChemDamageScore.DrawFlights();
                 BioChemArenaSupplies.DrawPrompt();
+                BioChemSupplyDrops.DrawLabels();
             }
         }
 
@@ -112,6 +114,7 @@ namespace BioChem
             writer.WriteFloat(message.Range);
             writer.WriteFloat(message.Radius);
             writer.WriteFloat(message.StunDuration);
+            writer.WriteBool(message.Scoped);
         }
 
         internal static BioChemDartMessage ReadDart(NetworkReader reader)
@@ -128,7 +131,8 @@ namespace BioChem
                 Speed = reader.ReadFloat(),
                 Range = reader.ReadFloat(),
                 Radius = reader.ReadFloat(),
-                StunDuration = reader.ReadFloat()
+                StunDuration = reader.ReadFloat(),
+                Scoped = reader.ReadBool()
             };
         }
 

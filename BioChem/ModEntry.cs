@@ -26,11 +26,12 @@ namespace BioChem
     /// 5=AmmoSync（S2C，AK 备弹同步：TargetUID=学生 TargetHp=剩余备弹；射击扣减/掏出/吃东西补弹后广播）
     /// 6=EatRefill（C2S，吃完一份食物上报补弹；服务端冷却校验）
     /// 7=PistolAmmoSync（S2C，手枪备弹同步：TargetUID=学生 TargetHp=剩余备弹）
-    /// 弹体 UID 是高位虚拟 UID（AK=0x6000… / 手枪=0x7000…），绝不与真实 unit UID 撞。
+    /// 8=SupplyResult（S2C，仅发给领取者：TargetHp=-1 为弹药，其余为主武器枚举值）。
+    /// 弹体 UID 的高四位区分武器；Scoped 用于巴雷特的开镜射击请求。
     /// </summary>
     public struct BioChemDartMessage : NetworkMessage
     {
-        public const byte Hit = 2, MgFire = 3, MgShot = 4, AmmoSync = 5, EatRefill = 6, PistolAmmoSync = 7;
+        public const byte Hit = 2, MgFire = 3, MgShot = 4, AmmoSync = 5, EatRefill = 6, PistolAmmoSync = 7, SupplyResult = 8;
         public byte Kind;
         public ulong TargetUID;    // Hit=目标玩家 / MgFire·MgShot=虚拟弹体 UID
         public int TargetHp;       // Hit 用
@@ -42,6 +43,7 @@ namespace BioChem
         public float Range;
         public float Radius;
         public float StunDuration;
+        public bool Scoped;
     }
 
     /// <summary>Kind: 2=Apply（S2C，服务端判定命中后广播眩晕）</summary>
@@ -125,6 +127,10 @@ namespace BioChem
         public uint arenaRound;
         public long[] arenaProps;       // 房主选出的原生场景单位
         public float[] arenaPropHeights;
+        public int[] dropIds;
+        public Vector3[] dropPositions;
+        public long[] primaryUids;
+        public int[] primaryGuns;
         public long[] damageScoreUids;
         public long[] damageScoreTotals;
         public List<long> infected = new List<long>();
@@ -358,9 +364,15 @@ namespace BioChem
                 // 捕获原生在服务端确认的命中，再广播生化扣血和减速。
                 harmony.Patch(AccessTools.Method(typeof(TaserProjectile), "ApplyHit"),
                     postfix: new HarmonyMethod(typeof(ModEntry), "AfterTaserHitApply"));
-                // 连发模式吞掉原生单击开火（否则一发就把嘴里的吹箭消耗掉），由 mod 连发循环接管；瞄准不受影响
+                // 学生枪械接管开火，继续借用吹箭筒的瞄准镜头。
                 harmony.Patch(AccessTools.Method(typeof(TaserComponent), "HandleInput"),
                     prefix: new HarmonyMethod(typeof(ModEntry), "BeforeTaserHandleInput"));
+                harmony.Patch(AccessTools.PropertyGetter(typeof(TaserComponent), nameof(TaserComponent.AimFieldOfView)),
+                    postfix: new HarmonyMethod(typeof(ModEntry), nameof(AfterTaserAimFov)));
+                harmony.Patch(AccessTools.PropertyGetter(typeof(TaserComponent), nameof(TaserComponent.IsAiming)),
+                    postfix: new HarmonyMethod(typeof(ModEntry), nameof(AfterTaserIsAiming)));
+                harmony.Patch(AccessTools.Method(typeof(GuideKeyItemPanel), "AddItemHints"),
+                    postfix: new HarmonyMethod(typeof(ModEntry), nameof(AfterMouthGunHints)));
                 // 消息注册挂到游戏自己的注册时机之后（防重注册清掉）
                 harmony.Patch(AccessTools.Method(typeof(RoomManager), "RegisterClientMessageHandlers"),
                     postfix: new HarmonyMethod(typeof(ModEntry), "RegisterClient"));
@@ -669,7 +681,7 @@ namespace BioChem
         // 服务端权威备弹：未记录过视为满（懒初始化）
         private static int GetDartAmmo(ulong uid)
         {
-            if (!dartAmmo.TryGetValue(uid, out int value)) return dartAmmo[uid] = Config.dartMaxAmmo;
+            if (!dartAmmo.TryGetValue(uid, out int value)) return dartAmmo[uid] = HeavyGuns.MaxAmmo(StudentWeapons.PrimaryOf(uid));
             return value;
         }
 
@@ -688,7 +700,7 @@ namespace BioChem
             selfDartAmmo = Mathf.Max(0, message.TargetHp);
             Ak47Weapon.OnAmmoSynced(); // 备弹权威校准：弹匣 clamp 到备弹内（备弹空则取消换弹）
             if (before >= 0 && selfDartAmmo > before)
-                NotifySelf("食物补充了 AK47 备弹：" + selfDartAmmo + "/" + Config.dartMaxAmmo);
+                NotifySelf("主武器弹药 +" + (selfDartAmmo - before));
         }
 
         // ===== 手枪备弹（服务端权威，与 AK 备弹同套路） =====
@@ -713,7 +725,7 @@ namespace BioChem
             selfPistolAmmo = Mathf.Max(0, message.TargetHp);
             PistolWeapon.OnAmmoSynced();
             if (before >= 0 && selfPistolAmmo > before)
-                NotifySelf("食物补充了手枪弹药：" + selfPistolAmmo + "/" + Config.pistolMaxAmmo);
+                NotifySelf("手枪弹药 +" + (selfPistolAmmo - before));
         }
 
         internal static int SelfPistolAmmo => selfPistolAmmo;
@@ -765,10 +777,11 @@ namespace BioChem
             int roll = UnityEngine.Random.Range(0, 3);
             if (roll == 0)
             {
-                if (Config.dartAmmoPerFood <= 0 || GetDartAmmo(sender) >= Config.dartMaxAmmo) return;
-                dartAmmo[sender] = Mathf.Min(Config.dartMaxAmmo, GetDartAmmo(sender) + Config.dartAmmoPerFood);
+                int max = HeavyGuns.MaxAmmo(StudentWeapons.PrimaryOf(sender));
+                if (Config.dartAmmoPerFood <= 0 || GetDartAmmo(sender) >= max) return;
+                dartAmmo[sender] = Mathf.Min(max, GetDartAmmo(sender) + Config.dartAmmoPerFood);
                 BroadcastAmmo(sender);
-                Log("[状态] " + GetName(sender) + " 吃东西补充 AK47 备弹至 " + dartAmmo[sender] + "/" + Config.dartMaxAmmo);
+                Log("[状态] " + GetName(sender) + " 吃东西补充主武器备弹至 " + dartAmmo[sender] + "/" + max);
             }
             else if (roll == 1)
             {
@@ -784,6 +797,41 @@ namespace BioChem
                 BroadcastGrenadeCount(sender);
                 Log("[状态] " + GetName(sender) + " 吃东西补回了一颗生化手雷");
             }
+        }
+
+        internal static bool CanCollectAmmo(ulong uid) => GetDartAmmo(uid) < HeavyGuns.MaxAmmo(StudentWeapons.PrimaryOf(uid))
+            || GetPistolAmmo(uid) < Config.pistolMaxAmmo;
+
+        internal static void CollectSupply(Unit student, StudentGun? weapon)
+        {
+            ulong uid = student.UID;
+            StudentGun gun = weapon ?? StudentWeapons.PrimaryOf(uid);
+            if (weapon.HasValue)
+            {
+                StudentWeapons.SetPrimary(uid, gun);
+                dartAmmo[uid] = HeavyGuns.MaxAmmo(gun);
+            }
+            else
+            {
+                dartAmmo[uid] = Mathf.Min(HeavyGuns.MaxAmmo(gun), GetDartAmmo(uid) + HeavyGuns.MagSize(gun));
+                pistolAmmo[uid] = Mathf.Min(Config.pistolMaxAmmo, GetPistolAmmo(uid) + Config.pistolMagSize);
+            }
+
+            BroadcastState(); // 先同步主武器与箱子的消失，再同步这次补给的弹药。
+            BroadcastAmmo(uid);
+            if (!weapon.HasValue) BroadcastPistolAmmo(uid);
+            var notice = new BioChemDartMessage
+            {
+                Kind = BioChemDartMessage.SupplyResult, TargetUID = uid, TargetHp = weapon.HasValue ? (int)gun : -1
+            };
+            if (student.isLocalPlayer) ApplySupplyNotice(notice);
+            else RoomManager.Instance.CurrentRoom?.GetConnectByPlayerUID(uid)?.Send(notice);
+        }
+
+        private static void ApplySupplyNotice(BioChemDartMessage message)
+        {
+            if (!UnitManager.IsSingletonActive() || message.TargetUID != UnitManager.Instance.localPlayerUID) return;
+            NotifySelf(message.TargetHp < 0 ? "已领取弹药补给" : "已领取「" + HeavyGuns.Name((StudentGun)message.TargetHp) + "」，主武器槽已更新");
         }
 
         internal static ulong EnsureAkEquipped(Unit student) => EnsureGunEquipped(student);
@@ -915,6 +963,8 @@ namespace BioChem
             bool pistol = StudentWeapons.Selected == StudentWeaponSlot.Secondary;
             if (!enabled || (!pistol && StudentWeapons.Selected != StudentWeaponSlot.Primary) || !CanClassAct()) return;
             if (!Input.GetMouseButton(0)) return; // 按住左键
+            StudentGun gun = pistol ? StudentGun.Pistol : StudentWeapons.LocalPrimary;
+            if (gun == StudentGun.Barrett && (!Input.GetMouseButtonDown(0) || !Ak47Weapon.Scoped)) return;
             if (pistol ? PistolWeapon.BlockFire() : Ak47Weapon.BlockFire()) return; // 换弹中/空匣不发（空匣且有备弹时自动换弹）
             if (Time.unscaledTime < mgNextFireAt) return;
             if (pistol ? SelfPistolAmmo <= 0 : selfDartAmmo <= 0) return; // 备弹耗尽（服务端 AmmoSync 权威校准，本地先扣保证手感）
@@ -931,12 +981,13 @@ namespace BioChem
             var args = new object[] { self, cam.transform, null };
             if (!(TaserTryBuildShotMethod.Invoke(taser, args) is bool ok) || !ok) return;
             var shot = (TaserFired_S2C)args[2];
+            HeavyGuns.ApplyBallistics(gun, ref shot);
             AimGunShot(cam, ref shot, pistol ? PistolWeapon.GetMuzzleWorldPos : (Func<Vector3, Vector3>)Ak47Weapon.GetMuzzleWorldPos);
 
-            mgNextFireAt = Time.unscaledTime + (pistol ? Config.pistolFireInterval : Config.fireInterval);
+            mgNextFireAt = Time.unscaledTime + HeavyGuns.FireInterval(gun);
             if (pistol) { if (SelfPistolAmmo > 0) selfPistolAmmo--; } // 本地乐观扣减，服务端 PistolAmmoSync 随后校准
             else if (selfDartAmmo > 0) selfDartAmmo--;
-            ulong shotUid = ComposeShotUid(self.UID, pistol ? ++pistolShotSeq : ++mgShotSeq, pistol);
+            ulong shotUid = ComposeGunShotUid(self.UID, pistol ? ++pistolShotSeq : ++mgShotSeq, gun);
             shot.accepted = true;
             shot.userUID = self.UID;
             shot.itemUID = shotUid;
@@ -954,7 +1005,8 @@ namespace BioChem
                 Speed = shot.speed,
                 Range = shot.range,
                 Radius = shot.radius,
-                StunDuration = shot.stunDuration
+                StunDuration = shot.stunDuration,
+                Scoped = gun == StudentGun.Barrett
             };
             if (NetRuntime.IsServer) OnServerMgFire(null, msg);
             else if (RoomManager.IsSingletonActive()) RoomManager.Instance.SendToServer(msg);
@@ -988,18 +1040,23 @@ namespace BioChem
         {
             bool pistol = IsPistolShotUid(shot.itemUID); // 弹体高位 UID 分枪声（AK/手枪共用 PlayFire 渲染）
             bool wasAk = renderingAkShot, wasPistol = renderingPistolShot;
+            StudentGun previous = renderingPrimaryGun;
             renderingAkShot = !pistol;
             renderingPistolShot = pistol;
+            renderingPrimaryGun = GunFromShotUid(shot.itemUID);
+            if (!pistol) Ak47Weapon.OnWorldShot(shot.userUID, renderingPrimaryGun);
             try { TaserPlayFireMethod?.Invoke(null, new object[] { shot }); }
-            finally { renderingAkShot = wasAk; renderingPistolShot = wasPistol; }
+            finally { renderingAkShot = wasAk; renderingPistolShot = wasPistol; renderingPrimaryGun = previous; }
         }
+
+        private static StudentGun renderingPrimaryGun;
 
         public static bool BeforeModLaunchSound(AudioEvents eventName, Vector3 position)
         {
             if (renderingPistolShot && eventName == ConfigManager.TaserSetting.launchSound)
                 return !PistolWeapon.TryPlayShotAt(position); // 手枪弹体换手枪声（AK 声变调兜底在 PistolWeapon 内部）
             return !renderingAkShot || eventName != ConfigManager.TaserSetting.launchSound
-                || !Ak47Weapon.TryPlayShotAt(position);
+                || !Ak47Weapon.TryPlayShotAt(position, renderingPrimaryGun);
         }
 
         private static TaserFired_S2C BuildShot(BioChemDartMessage m)
@@ -1021,7 +1078,7 @@ namespace BioChem
         // ===== 连发吹箭筒：服务端结算 =====
 
         // 校验后把这一发注册进原生 taserShots（命中校验/眩晕/Hit 广播全走原生），再广播弹体渲染。
-        // 按射手当前槽位分支：主武器=AK47 节奏/备弹，副武器=手枪节奏/备弹（同一嘴叼承载物）
+        // 武器、射速和备弹都按服务端当前槽位结算。
         private static void OnServerMgFire(NetworkConnectionToClient connection, BioChemDartMessage message)
         {
             if (!NetRuntime.IsServer || message.Kind != BioChemDartMessage.MgFire) return;
@@ -1032,10 +1089,18 @@ namespace BioChem
                 if (sender == 0) return;
                 Unit shooter = UnitManager.Instance.GetUnitByUID(sender);
                 if (!StudentWeapons.CanAttack(shooter)) return;
-                bool pistol = StudentWeapons.ServerSelectionOf(sender) == StudentWeaponSlot.Secondary;
-                if (Time.unscaledTime < (mgFireUntil.TryGetValue(sender, out float until) ? until : 0f)) return;
+                StudentWeaponSlot slot = StudentWeapons.ServerSelectionOf(sender);
+                if (slot != StudentWeaponSlot.Primary && slot != StudentWeaponSlot.Secondary) return;
+                StudentGun gun = StudentWeapons.GunFor(sender, slot);
+                bool pistol = gun == StudentGun.Pistol;
+                if (gun == StudentGun.Barrett && !message.Scoped) return;
+                float now = Time.unscaledTime;
+                float readyAt = mgFireUntil.GetValueOrDefault(sender);
+                // 高速连发的包可能在同一网络帧到达，允许一小段到包抖动，节拍仍从上一个允许时点向后推。
+                float earlyWindow = gun == StudentGun.Minigun ? 0.013f : 0f;
+                if (now + earlyWindow < readyAt) return;
                 uint sequence = (uint)(message.TargetUID & ShotSequenceMask);
-                if (message.TargetUID != ComposeShotUid(sender, sequence, pistol)) return;
+                if (message.TargetUID != ComposeGunShotUid(sender, sequence, gun)) return;
                 if (pistol ? GetPistolAmmo(sender) <= 0 : GetDartAmmo(sender) <= 0) return; // 备弹耗尽：服务端拒发
                 if (float.IsNaN(message.Origin.x) || float.IsInfinity(message.Origin.x)
                     || float.IsNaN(message.Direction.x) || float.IsInfinity(message.Direction.x)) return;
@@ -1046,11 +1111,14 @@ namespace BioChem
                 if (mouthItem == null || !mouthItem.isActived || !issuedTaser.TryGetValue(sender, out ulong itemUid)
                     || mouthItem.UID != itemUid) return;
 
-                mgFireUntil[sender] = Time.unscaledTime + (pistol ? Config.pistolFireInterval : Config.fireInterval);
+                var shot = BuildShot(message);
+                shot.userUID = sender;
+                HeavyGuns.ApplyBallistics(gun, ref shot);
+                mgFireUntil[sender] = Mathf.Max(now, readyAt) + HeavyGuns.FireInterval(gun);
                 if (pistol) pistolAmmo[sender] = GetPistolAmmo(sender) - 1;
                 else dartAmmo[sender] = GetDartAmmo(sender) - 1;
-                RecordTaserShot(message.TargetUID, sender, message.StunDuration, message.Range, message.Speed);
-                PlayFireShot(BuildShot(message)); // 服务器本机渲染（host 视角）；host 射手时 PlayFire 去重跳过
+                RecordTaserShot(message.TargetUID, sender, shot.stunDuration, shot.range, shot.speed);
+                if (!shooter.isLocalPlayer) PlayFireShot(shot); // 房主自己开枪已经本地预测。
                 Broadcast(new BioChemDartMessage
                 {
                     Kind = BioChemDartMessage.MgShot,
@@ -1058,9 +1126,9 @@ namespace BioChem
                     UserUID = sender,
                     Origin = message.Origin,
                     Direction = message.Direction,
-                    Speed = message.Speed,
-                    Range = message.Range,
-                    Radius = message.Radius,
+                    Speed = shot.speed,
+                    Range = shot.range,
+                    Radius = shot.radius,
                     StunDuration = message.StunDuration
                 });
                 if (pistol) BroadcastPistolAmmo(sender); // 每发校准射手端备弹，防网络抖动下与本地乐观扣减漂移
@@ -1112,25 +1180,40 @@ namespace BioChem
             return false;
         }
 
-        private static ulong ComposeShotUid(ulong playerUid, uint sequence, bool pistol)
+        private const ulong BarrettShotUidBase = 0x8000000000000000UL;
+        private const ulong MinigunShotUidBase = 0x9000000000000000UL;
+
+        private static ulong ComposeGunShotUid(ulong playerUid, uint sequence, StudentGun gun)
         {
             // 高 4 位区分武器，中间 32 位保留完整入房编号，低 28 位记录弹体序号。
-            return (pistol ? PistolShotUidBase : VirtualShotUidBase)
-                | ((ulong)UnitUID.GetJoinId(playerUid) << ShotSequenceBits)
-                | (sequence & ShotSequenceMask);
+            ulong prefix = gun switch
+            {
+                StudentGun.Pistol => PistolShotUidBase,
+                StudentGun.Barrett => BarrettShotUidBase,
+                StudentGun.Minigun => MinigunShotUidBase,
+                _ => VirtualShotUidBase
+            };
+            return prefix | ((ulong)UnitUID.GetJoinId(playerUid) << ShotSequenceBits) | (sequence & ShotSequenceMask);
         }
 
-        // 连发吹箭的虚拟弹体 UID（高位 0b011）；真实 unit UID 远小于该段
         private static bool IsModDartUid(ulong uid)
         {
-            return (uid & 0xE000000000000000UL) == VirtualShotUidBase;
+            ulong prefix = uid & 0xF000000000000000UL;
+            return prefix == VirtualShotUidBase || prefix == PistolShotUidBase || prefix == BarrettShotUidBase || prefix == MinigunShotUidBase;
         }
 
-        // 手枪的虚拟弹体 UID（bit60 置位 0b0111；仍通过 IsModDartUid 的 0b1110 掩码——命中结算与 AK 同管线）
         private static bool IsPistolShotUid(ulong uid)
         {
             return (uid & 0xF000000000000000UL) == PistolShotUidBase;
         }
+
+        private static StudentGun GunFromShotUid(ulong uid) => (uid & 0xF000000000000000UL) switch
+        {
+            PistolShotUidBase => StudentGun.Pistol,
+            BarrettShotUidBase => StudentGun.Barrett,
+            MinigunShotUidBase => StudentGun.Minigun,
+            _ => StudentGun.Ak47
+        };
 
         public static void BeforeTaserImpact(TaserImpact_C2S impact)
         {
@@ -1153,29 +1236,15 @@ namespace BioChem
                 Unit target = UnitManager.Instance.GetUnitByUID(impact.targetUID);
                 if (!IsLivingTeacherOpponent(target) || !target.isPlayer || downedUntil.ContainsKey(target.UID)) return;
 
-                bool pistolShot = IsPistolShotUid(impact.itemUID);
-                int damage;
-                byte stacks;
-                if (pistolShot)
-                {
-                    // 手枪：固定伤害、无感染加成、不叠减速（SlowStacks 带当前权威层数回去，防误清已有减速）
-                    damage = Config.pistolDamage;
-                    stacks = (byte)PruneServerSlow(target.UID).Count;
-                }
-                else
-                {
-                    var expiries = PruneServerSlow(target.UID);
-                    if (expiries.Count < Config.dartSlowMaxStacks) // 层数封顶，与服务端移速口径一致
-                        expiries.Add(Time.unscaledTime + Config.dartSlowSeconds);
-                    stacks = (byte)Mathf.Min(Config.dartSlowMaxStacks, expiries.Count);
-                    damage = EffectiveDartDamage();
-                }
+                StudentGun gun = GunFromShotUid(impact.itemUID);
+                int damage = HeavyGuns.Damage(gun);
+                var expiries = PruneServerSlow(target.UID);
+                if (gun == StudentGun.Ak47 && expiries.Count < Config.dartSlowMaxStacks)
+                    expiries.Add(Time.unscaledTime + Config.dartSlowSeconds);
+                byte stacks = (byte)Mathf.Min(Config.dartSlowMaxStacks, expiries.Count);
                 int newHp = ApplyTeacherDamage(target.UID, damage, impact.userUID);
                 PublishDartHit(target.UID, newHp, stacks);
-                if (pistolShot)
-                    Log("[状态] 手枪命中 " + GetName(target.UID) + "（伤害 " + damage + "），HP " + hp[target.UID]);
-                else
-                    Log("[状态] 吹箭命中 " + GetName(target.UID) + "（伤害 " + damage + "，感染加成 +" + (DartDamageBonus() * 100f).ToString("0") + "%），HP " + hp[target.UID] + "，减速 " + stacks + "/" + Config.dartSlowMaxStacks);
+                Log("[状态] " + HeavyGuns.Name(gun) + " 命中 " + GetName(target.UID) + "（伤害 " + damage + "），HP " + newHp);
                 if (newHp <= 0) DownUnit(target.UID);
             }
             catch (Exception e)
@@ -2235,6 +2304,7 @@ namespace BioChem
 
         private static void ClearRoundState(bool keepDamageScores = false)
         {
+            BioChemSupplyDrops.Reset();
             if (!keepDamageScores)
             {
                 BioChemDamageScore.Reset();
@@ -2356,6 +2426,8 @@ namespace BioChem
             var dto = new BioChemStateDto { enabled = enabled, cfg = JsonUtility.ToJson(BioChemConfig.Instance) };
             BioChemArena.WriteState(dto);
             BioChemDamageScore.WriteState(dto);
+            BioChemSupplyDrops.WriteState(dto);
+            StudentWeapons.WritePrimaryState(dto);
             foreach (ulong uid in infected) dto.infected.Add((long)uid);
             foreach (ulong uid in hunters) dto.hunters.Add((long)uid);
             foreach (ulong uid in killedTeachers) dto.killed.Add((long)uid);
@@ -2412,6 +2484,7 @@ namespace BioChem
             enabled = dto.enabled;
             BioChemArena.ReadState(dto);
             BioChemDamageScore.ReadState(dto);
+            BioChemSupplyDrops.ReadState(dto);
             // 房主数值配置随快照应用（各端行为/显示一致；只覆盖运行时值，不动本地磁盘文件）
             if (!string.IsNullOrEmpty(dto.cfg))
             {
@@ -2457,6 +2530,7 @@ namespace BioChem
                 if (dto.hpUids[i] != 0) hp[(ulong)dto.hpUids[i]] = dto.hpVals[i];
             // 武器栏快照：全员槽位视图重建 + 手枪备弹/手雷数对齐（中途加入自愈）
             StudentWeapons.ApplySnapshot(dto.slotUids, dto.slotVals);
+            StudentWeapons.ReadPrimaryState(dto);
             pistolAmmo.Clear();
             for (int i = 0; i < dto.pistolUids.Count && i < dto.pistolVals.Count; i++)
                 if (dto.pistolUids[i] != 0) pistolAmmo[(ulong)dto.pistolUids[i]] = Mathf.Max(0, dto.pistolVals[i]);
@@ -2515,6 +2589,7 @@ namespace BioChem
             }
             if (NetRuntime.IsServer)
             {
+                BioChemSupplyDrops.TickServer(BroadcastState);
                 TickPendingStrikes();               // 军刀挥刀末端的延迟判定
                 BioGrenade.TickServerFuse(OnGrenadeFuseDue); // 手雷引信到点权威结算
                 TickPillarInfection();
@@ -2706,7 +2781,41 @@ namespace BioChem
             if (command == eCmdType.UseItem) return false;
             bool aimingSlot = StudentWeapons.Selected == StudentWeaponSlot.Primary
                 || StudentWeapons.Selected == StudentWeaponSlot.Secondary;
+            if (StudentWeapons.Selected == StudentWeaponSlot.Primary && StudentWeapons.LocalPrimary == StudentGun.Minigun)
+                aimingSlot = false;
             return command != eCmdType.UseItem2 || click == eClickType.Release || aimingSlot;
+        }
+
+        private static bool IsScopedBarrett(TaserComponent taser) => enabled && StudentWeapons.Selected == StudentWeaponSlot.Primary
+            && StudentWeapons.LocalPrimary == StudentGun.Barrett && StudentWeapons.IsLocalGun(taser.owner);
+
+        private static void AfterTaserAimFov(TaserComponent __instance, ref float __result)
+        {
+            if (IsScopedBarrett(__instance)) __result = HeavyGuns.ScopeFov;
+        }
+
+        private static void AfterTaserIsAiming(TaserComponent __instance, ref bool __result)
+        {
+            if (!__result || !enabled || StudentWeapons.Selected != StudentWeaponSlot.Primary || !StudentWeapons.IsLocalGun(__instance.owner)) return;
+            switch (StudentWeapons.LocalPrimary)
+            {
+                case StudentGun.Minigun:
+                    __result = false;
+                    break;
+                case StudentGun.Barrett:
+                    __result = !Ak47Weapon.CyclingBolt && !Ak47Weapon.Reloading && CanClassAct()
+                        && StudentWeapons.CanAttack(UnitManager.Instance.localPlayer);
+                    break;
+            }
+        }
+
+        private static void AfterMouthGunHints(bool mouthItem, List<GuideKeyItemPanel.GuideKeyData> ___mGuideKeyData)
+        {
+            if (!mouthItem || !enabled || StudentWeapons.Selected != StudentWeaponSlot.Primary
+                || StudentWeapons.LocalPrimary != StudentGun.Minigun) return;
+            Unit carried = UnitManager.Instance.localPlayer?.GetComponent<MouthItemUseComponent>()?.currentMouthItem;
+            if (carried?.GetComponent<TaserComponent>() != null)
+                ___mGuideKeyData.RemoveAll(hint => hint.ActionKey == nameof(eCmdType.UseItem2));
         }
 
         // F7 有 Rewired 与 IMGUI 两条通道，同一帧可能都触发，节流防双开关。
@@ -2780,7 +2889,7 @@ namespace BioChem
             // 新建房间：清掉上一局服务端瞬态（enabled 是房主设置，跨房保留）
             BioChemRoundRoles.Reset();
             BioChemArena.Reset();
-            BioChemConfig.RestoreLocalArenaSetting();
+            BioChemConfig.RestoreLocalRoundSettings();
             ClearRoundState();
             StudentWeapons.ResetLocalItem();
         }
@@ -2791,6 +2900,7 @@ namespace BioChem
             if (message.Kind == BioChemDartMessage.Hit) ApplyDartHit(message);
             else if (message.Kind == BioChemDartMessage.AmmoSync) ApplyAmmoSyncLocal(message);
             else if (message.Kind == BioChemDartMessage.PistolAmmoSync) ApplyPistolAmmoSyncLocal(message);
+            else if (message.Kind == BioChemDartMessage.SupplyResult) ApplySupplyNotice(message);
             else if (message.Kind == BioChemDartMessage.MgShot)
             {
                 // 射手自己跳过（本地已预测渲染）；其他端渲染弹体（原生拖尾/音效由 PlayFire 播放，按弹体 UID 分枪声）

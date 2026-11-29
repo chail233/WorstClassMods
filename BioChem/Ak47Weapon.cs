@@ -7,20 +7,11 @@ using UnityEngine;
 namespace BioChem
 {
     /// <summary>
-    /// 学生连发吹箭的 AK47 表现层：手持枪模型（世界枪+第一人称 viewmodel）、口焰、后坐、曳光弹、真枪声、30 发弹匣+R 换弹。
-    /// 核心原则：原生 Taser 管线全保留（物品/TryBuildShot/taserShots 注册表/OnTaserImpact 伤害减速/AmmoSync）——
-    /// 原生单发已移除，Taser 管线只有 mod 连发在用，因此整体替换表现层不动网络与平衡：
-    /// - 弹道视觉：换装 ConfigManager.TaserSetting.projectilePrefab 为本地构建的曳光弹（PlayFire 实例化/飞行/命中特效走原生）
-    /// - 枪声：PlayFire 生成 AK 弹体时，由 FMOD CoreSystem 以 3D 方式播放打包的枪声（文件缺失时合成 PCM）。
-    /// - 枪口起点：射击方向由当前枪口和屏幕中心射线确定，本地预测与远端曳光同源。
-    /// - 弹匣：纯客户端表现层（MagSize 发打空自动换弹、R 手动换弹、AmmoSync 校准时 clamp），备弹仍是服务端权威
-    /// - 模型：ModDirectory/Assets/ak47.obj（CC0，OpenGameArt Low Poly Weapon Pack）运行时解析；缺失/失败回退程序化拼装
-    /// 显隐规则：嘴上挂着 Taser 物品 = 手持 AK（世界枪挂 HandPosition + 本机 viewmodel），同时 Taser 模型渲染器隐藏。
+    /// 主武器的模型、口焰、后坐和弹匣。AK47、巴雷特和加特林共用原生 Taser 承载物，服务端按槽位确认备弹与射速。
     /// </summary>
     internal static class Ak47Weapon
     {
-        internal const int MagSize = 30;
-        internal const float ReloadSeconds = 2.0f;
+        internal static int MagSize => HeavyGuns.MagSize(StudentWeapons.LocalPrimary);
         private const float WorldScanInterval = 0.25f;
         private const float FlashDuration = 0.05f;
         private const float RecoilPosKick = 0.05f;   // viewmodel 后坐（沿 -Z 位移冲量）
@@ -38,11 +29,13 @@ namespace BioChem
         private sealed class Rig
         {
             public Transform gun;
-            public Quaternion restRot;
+            public StudentGun kind;
+            public Transform rotor;
+            public float firingUntil;
         }
 
         private static string modDir;
-        private static Transform templateGun;   // 模型模板（隐藏常驻；实例化给各端各枪）
+        private static readonly Dictionary<StudentGun, Transform> templates = new Dictionary<StudentGun, Transform>();
         private static readonly Dictionary<ulong, Rig> worldGuns = new Dictionary<ulong, Rig>();
         private static Transform viewGun, viewMuzzle, viewFlashQuad, viewFlashLight;
         private static Quaternion viewRestRot;
@@ -54,7 +47,11 @@ namespace BioChem
         private static bool reloading;
         private static float reloadDoneAt;
         private static float worldScanAt;
-        private static bool modelTried;
+        private static float boltUntil;
+        private static Transform viewRotor;
+        private static Transform viewBolt;
+        private static Vector3 viewBoltRest;
+        private static bool weaponScoped;
 
         // 曳光弹换装 + 枪声
         private static FMOD.Sound shotSound;
@@ -66,11 +63,14 @@ namespace BioChem
         internal static bool Reloading => reloading;
         internal static bool Equipped => equipped;
         internal static float ReloadRemain => Mathf.Max(0f, reloadDoneAt - Time.unscaledTime);
+        internal static bool CyclingBolt => Time.unscaledTime < boltUntil;
+        internal static float BoltRemain => Mathf.Max(0f, boltUntil - Time.unscaledTime);
+        internal static bool Scoped => weaponScoped && equipped && !CyclingBolt && !Reloading;
 
         /// <summary>连发 gate：换弹中/空匣不发；空匣且还有备弹时触发自动换弹（按住扳机即换）。未装备时返回 true 拦住（防止未装备就污染弹匣状态）。</summary>
         internal static bool BlockFire()
         {
-            if (reloading) return true;
+            if (reloading || CyclingBolt) return true;
             if (!equipped) return true; // 嘴上还没挂上吹箭（物品异步加载中）：不能走弹匣逻辑
             if (mag > 0) return false;
             if (ModEntry.SelfDartAmmo > 0) StartReload(); // 打空自动换弹（CF 式：按住左键自动续）
@@ -80,16 +80,24 @@ namespace BioChem
         internal static void OnShotFired()
         {
             mag = Mathf.Max(0, mag - 1);
-            recoilPos = RecoilPosKick;
-            recoilRot = RecoilRotKick;
-            flashUntil = Time.unscaledTime + FlashDuration;
+            StudentGun gun = StudentWeapons.LocalPrimary;
+            float kick = gun == StudentGun.Barrett ? 2.2f : gun == StudentGun.Minigun ? 0.42f : 1f;
+            recoilPos = RecoilPosKick * kick;
+            recoilRot = RecoilRotKick * kick;
+            float now = Time.unscaledTime;
+            flashUntil = now + (gun == StudentGun.Minigun ? 0.035f : FlashDuration);
+            if (gun == StudentGun.Barrett)
+            {
+                boltUntil = now + HeavyGuns.BoltSeconds;
+                weaponScoped = false;
+            }
             SetFlashVisible(true);
-            if (mag <= 0 && ModEntry.SelfDartAmmo > 0) StartReload();
+            if (mag <= 0 && ModEntry.SelfDartAmmo > 0 && !CyclingBolt) StartReload();
         }
 
         internal static bool TryReload() // R 键手动换弹
         {
-            if (!equipped || reloading || mag >= MagSize || ModEntry.SelfDartAmmo <= 0) return false;
+            if (!equipped || reloading || CyclingBolt || mag >= MagSize || ModEntry.SelfDartAmmo <= 0) return false;
             StartReload();
             return true;
         }
@@ -98,7 +106,7 @@ namespace BioChem
         {
             if (reloading) return; // BlockFire 每帧调用：守卫防 reloadDoneAt 被无限推后
             reloading = true;
-            reloadDoneAt = Time.unscaledTime + ReloadSeconds;
+            reloadDoneAt = Time.unscaledTime + HeavyGuns.ReloadSeconds(StudentWeapons.LocalPrimary);
         }
 
         internal static void OnAmmoSynced() // 备弹权威校准：弹匣不得多于备弹
@@ -112,17 +120,31 @@ namespace BioChem
             return viewMuzzle != null ? viewMuzzle.position : fallback;
         }
 
+        internal static void OnPrimaryChanged()
+        {
+            equipped = false;
+            magInitialized = false;
+            weaponScoped = false;
+            reloading = false;
+            boltUntil = flashUntil = recoilPos = recoilRot = 0f;
+            mag = 0;
+            HideViewmodel();
+            worldScanAt = 0f;
+        }
+
+        internal static void OnWorldShot(ulong uid, StudentGun gun)
+        {
+            if (gun == StudentGun.Minigun && worldGuns.TryGetValue(uid, out var rig))
+                rig.firingUntil = Time.unscaledTime + 0.13f;
+        }
+
         /// <summary>回合重置/模式关闭：全收。玩家单位跨局存活，世界枪必须显式销毁（只清注册表会让枪一直挂在手上，重新装备时重复堆积）。</summary>
         internal static void ResetForNewRound()
         {
             foreach (var pair in worldGuns)
                 if (pair.Value.gun != null) Object.Destroy(pair.Value.gun.gameObject);
             worldGuns.Clear();
-            HideViewmodel();
-            equipped = false;
-            mag = 0;
-            magInitialized = false;
-            reloading = false;
+            OnPrimaryChanged();
         }
 
         // ===== 初始化（OnLoad 调用；内部各步均带懒重试） =====
@@ -181,20 +203,23 @@ namespace BioChem
             }
         }
 
-        internal static bool TryPlayShotAt(Vector3 position)
+        internal static bool TryPlayShotAt(Vector3 position, StudentGun gun = StudentGun.Ak47)
         {
             TryLoadShotSound();
             if (!soundReady) return false;
             try
             {
                 AudioManager audio = MonoSingletonT<AudioManager>.Instance;
-                float volume = 0.6f * audio._mainVolum * audio.GetSFXVolume();
+                float gain = gun == StudentGun.Barrett ? 0.85f : gun == StudentGun.Minigun ? 0.32f : 0.6f;
+                float pitch = gun == StudentGun.Barrett ? 0.67f : gun == StudentGun.Minigun ? 1.22f : 1f;
+                float volume = gain * audio._mainVolum * audio.GetSFXVolume();
                 if (RuntimeManager.CoreSystem.playSound(shotSound, default(ChannelGroup), true, out Channel channel) != RESULT.OK)
                     return false;
                 VECTOR pos = new VECTOR { x = position.x, y = position.y, z = position.z };
                 VECTOR vel = default(VECTOR);
                 if (channel.set3DAttributes(ref pos, ref vel) == RESULT.OK
                     && channel.set3DMinMaxDistance(3f, 60f) == RESULT.OK
+                    && channel.setPitch(pitch) == RESULT.OK
                     && channel.setVolume(volume) == RESULT.OK
                     && channel.setPaused(false) == RESULT.OK)
                     return true;
@@ -222,6 +247,7 @@ namespace BioChem
             float now = Time.unscaledTime;
             Unit self = UnitManager.Instance.localPlayer;
             Unit mouthItem = self?.GetComponent<MouthItemUseComponent>()?.currentMouthItem;
+            StudentGun gun = StudentWeapons.LocalPrimary;
             bool holdingAk = StudentWeapons.Selected == StudentWeaponSlot.Primary && StudentWeapons.CanSelect(self)
                 && StudentWeapons.IsLocalAk(mouthItem) && mouthItem.isActived;
             if (holdingAk != equipped)
@@ -240,12 +266,17 @@ namespace BioChem
                     HideViewmodel();
                 }
             }
-            UpdateViewmodel(now);
+            if (gun == StudentGun.Barrett && equipped && !CyclingBolt && mag == 0 && ModEntry.SelfDartAmmo > 0) StartReload();
+            weaponScoped = equipped && gun == StudentGun.Barrett && !CyclingBolt && !reloading
+                && mouthItem.GetComponent<TaserComponent>()?.IsAiming == true;
+            UpdateViewmodel(now, gun);
             if (now >= worldScanAt)
             {
                 worldScanAt = now + WorldScanInterval;
                 ScanWorldGuns();
             }
+            foreach (Rig rig in worldGuns.Values)
+                if (rig.rotor != null && now < rig.firingUntil) rig.rotor.Rotate(0f, 0f, Time.unscaledDeltaTime * 1260f, Space.Self);
             if (reloading && now >= reloadDoneAt)
             {
                 reloading = false;
@@ -272,10 +303,10 @@ namespace BioChem
                 // 自己看 equipped（Selected==Primary 且已同步挂载）
                 bool hasTaser = unit.isLocalPlayer
                     ? equipped
-                    : MouthHasTaser(unit) && StudentWeapons.RemoteSlotOf(unit.UID) != StudentWeaponSlot.Secondary;
+                    : MouthHasTaser(unit) && StudentWeapons.RemoteSlotOf(unit.UID) == StudentWeaponSlot.Primary;
                 if (hasTaser)
                 {
-                    EnsureWorldGun(unit);
+                    EnsureWorldGun(unit, StudentWeapons.PrimaryOf(unit.UID));
                     HideMouthTaserVisual(unit);
                     seen.Add(unit.UID);
                 }
@@ -294,13 +325,16 @@ namespace BioChem
                 if (r.enabled) r.enabled = false;
         }
 
-        private static void EnsureWorldGun(Unit unit)
+        private static void EnsureWorldGun(Unit unit, StudentGun kind)
         {
-            if (worldGuns.ContainsKey(unit.UID)) return;
+            if (worldGuns.TryGetValue(unit.UID, out var existing))
+            {
+                if (existing.gun != null && existing.kind == kind) return;
+                RemoveWorldGun(unit.UID);
+            }
             Transform hand = unit.GetPartRoot(EUnitPartType.HandPosition);
             if (hand == null) return;                 // 模型部件未就绪，下次扫描重试
-            if (!EnsureModelTemplate()) return;
-            Transform gun = Object.Instantiate(templateGun);
+            Transform gun = Object.Instantiate(GetModelTemplate(kind));
             gun.SetParent(hand, false);
             Transform itemRef = unit.GetPartRoot(EUnitPartType.ItemHandPos);
             if (itemRef != null)
@@ -316,7 +350,7 @@ namespace BioChem
             gun.gameObject.SetActive(true);
             int layer = LayerMask.NameToLayer(unit.isLocalPlayer ? "PlayerSelf" : "Player");
             if (layer >= 0) WeaponModels.SetLayerRecursive(gun.gameObject, layer);
-            worldGuns[unit.UID] = new Rig { gun = gun, restRot = gun.localRotation };
+            worldGuns[unit.UID] = new Rig { gun = gun, kind = kind, rotor = gun.Find("rotor") };
         }
 
         private static void RemoveWorldGun(ulong uid)
@@ -328,20 +362,28 @@ namespace BioChem
 
         // ===== viewmodel（本地第一人称持枪） =====
 
-        private static void UpdateViewmodel(float now)
+        private static void UpdateViewmodel(float now, StudentGun kind)
         {
             if (!equipped)
             {
                 if (viewGun != null) HideViewmodel();
                 return;
             }
-            if (viewGun == null) ShowViewmodel(); // 相机晚就绪时逐帧重试
+            if (viewGun == null) ShowViewmodel(kind); // 相机晚就绪时逐帧重试
             if (viewGun == null) return;
+            if (viewGun.gameObject.activeSelf == Scoped) viewGun.gameObject.SetActive(!Scoped);
             // 后坐衰减（位置回位 + 上抬回位）
             recoilPos = Mathf.MoveTowards(recoilPos, 0f, Time.unscaledDeltaTime * 0.5f);
             recoilRot = Mathf.MoveTowards(recoilRot, 0f, Time.unscaledDeltaTime * 60f);
-            viewGun.localPosition = viewRestPos + Vector3.back * recoilPos;
-            viewGun.localRotation = viewRestRot * Quaternion.Euler(-recoilRot, 0f, 0f);
+            float bolt = kind == StudentGun.Barrett && CyclingBolt ? Mathf.Sin(BoltRemain / HeavyGuns.BoltSeconds * Mathf.PI) : 0f;
+            viewGun.localPosition = viewRestPos + Vector3.back * (recoilPos + 0.10f * bolt) + Vector3.down * (0.045f * bolt);
+            viewGun.localRotation = viewRestRot * Quaternion.Euler(-recoilRot + 10f * bolt, 0f, -21f * bolt);
+            if (viewBolt != null)
+            {
+                viewBolt.localPosition = viewBoltRest + Vector3.back * (0.13f * bolt);
+                viewBolt.localRotation = Quaternion.Euler(0f, 0f, 58f * bolt);
+            }
+            if (viewRotor != null && now < flashUntil + 0.10f) viewRotor.Rotate(0f, 0f, Time.unscaledDeltaTime * 1260f, Space.Self);
             // 口焰计时
             bool flashOn = now < flashUntil;
             if (viewFlashQuad != null && viewFlashQuad.gameObject.activeSelf != flashOn)
@@ -351,20 +393,22 @@ namespace BioChem
             }
         }
 
-        private static void ShowViewmodel()
+        private static void ShowViewmodel(StudentGun kind)
         {
             if (viewGun != null || !MonoSingletonT<SceneManager>.IsSingletonActive()) return;
             Camera camera = MonoSingletonT<SceneManager>.Instance.MainCamera;
             if (camera == null) return;
-            if (!EnsureModelTemplate()) return;
-            viewGun = Object.Instantiate(templateGun);
+            viewGun = Object.Instantiate(GetModelTemplate(kind));
             viewGun.SetParent(camera.transform, false);
-            viewGun.localPosition = ViewLocalPos;
+            viewGun.localPosition = kind == StudentGun.Minigun ? new Vector3(0.38f, -0.34f, 0.64f) : ViewLocalPos;
             viewGun.localRotation = Quaternion.Euler(ViewLocalEuler);
             viewRestPos = viewGun.localPosition;
             viewRestRot = viewGun.localRotation;
             viewGun.gameObject.SetActive(true);
             viewMuzzle = viewGun.Find("muzzle");
+            viewRotor = viewGun.Find("rotor");
+            viewBolt = viewGun.Find("bolt");
+            if (viewBolt != null) viewBoltRest = viewBolt.localPosition;
             BuildViewFlash();
         }
 
@@ -373,6 +417,8 @@ namespace BioChem
             if (viewGun != null) Object.Destroy(viewGun.gameObject);
             viewGun = null;
             viewMuzzle = null;
+            viewRotor = null;
+            viewBolt = null;
             viewFlashQuad = null;
             viewFlashLight = null;
         }
@@ -426,31 +472,29 @@ namespace BioChem
 
         // ===== 模型模板（OBJ 优先，程序化兜底） =====
 
-        private static bool EnsureModelTemplate()
+        private static Transform GetModelTemplate(StudentGun kind)
         {
-            if (templateGun != null) return true;
-            if (modelTried) return false;
-            modelTried = true;
+            if (templates.TryGetValue(kind, out Transform template) && template != null) return template;
             try
             {
-                string objPath = string.IsNullOrEmpty(modDir) ? null : Path.Combine(modDir, "Assets", "ak47.obj");
-                templateGun = objPath != null && File.Exists(objPath)
-                    ? WeaponModels.LoadObj(objPath, "Ak47Model", new Color(0.18f, 0.17f, 0.16f), 0.45f, ModelLength, 180f, ObjMuzzle, out _,
-                        textureFile: string.IsNullOrEmpty(modDir) ? null : Path.Combine(modDir, "Assets", "ak47.png"),
-                        modelRollDeg: 180f) // CS1.6 转出的 OBJ 上下颠倒：绕枪管轴 roll 180° 正过来
-                    : null;
-                if (templateGun != null)
-                    ModEntry.Log?.Invoke("[状态] AK47 模型已加载（OBJ）");
+                if (kind == StudentGun.Ak47)
+                {
+                    string objPath = string.IsNullOrEmpty(modDir) ? null : Path.Combine(modDir, "Assets", "ak47.obj");
+                    if (objPath != null && File.Exists(objPath))
+                        template = WeaponModels.LoadObj(objPath, "Ak47Model", new Color(0.18f, 0.17f, 0.16f), 0.45f, ModelLength, 180f, ObjMuzzle, out _,
+                            textureFile: Path.Combine(modDir, "Assets", "ak47.png"), modelRollDeg: 180f);
+                }
+                else template = HeavyGunModels.Load(kind, modDir);
             }
             catch (System.Exception e)
             {
-                ModEntry.Log?.Invoke("[状态] AK47 模型加载失败，回退程序化拼装：" + e.Message);
-                templateGun = null;
+                ModEntry.Log?.Invoke("[状态] " + HeavyGuns.Name(kind) + " 模型加载失败：" + e.Message);
             }
-            if (templateGun == null) templateGun = BuildProceduralAk();
-            templateGun.gameObject.SetActive(false);
-            Object.DontDestroyOnLoad(templateGun);
-            return templateGun != null;
+            template ??= kind == StudentGun.Ak47 ? BuildProceduralAk() : HeavyGunModels.Build(kind);
+            template.gameObject.SetActive(false);
+            Object.DontDestroyOnLoad(template.gameObject);
+            templates[kind] = template;
+            return template;
         }
 
         // 程序化兜底 AK：机匣/枪管/导气管/准星/木护木/斜弹匣/握把/枪托，枪口 +Z 前方

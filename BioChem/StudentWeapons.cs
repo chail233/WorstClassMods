@@ -39,6 +39,7 @@ public struct BioChemWeaponSlotMessage : NetworkMessage
         private static readonly Dictionary<ulong, StudentWeaponSlot> serverSelection = new Dictionary<ulong, StudentWeaponSlot>();
         // 全员槽位视图：服务端广播 + 快照对齐。远端世界模型（AK/手枪/军刀/手雷）显隐都以此为准
         private static readonly Dictionary<ulong, StudentWeaponSlot> slotByUid = new Dictionary<ulong, StudentWeaponSlot>();
+        private static readonly Dictionary<ulong, StudentGun> primaryByUid = new Dictionary<ulong, StudentGun>();
         // 本地玩家各槽位最近一次发放的物品 UID（主/副武器用）。切槽后旧物品等原生收回消息销毁，
         // 期间仍要拦住它的原生单击开火——所以按槽位各留一份，不互相覆盖
         private static readonly ulong[] localSlotItemUid = new ulong[8];
@@ -46,7 +47,53 @@ public struct BioChemWeaponSlotMessage : NetworkMessage
         internal static StudentWeaponSlot Selected { get; private set; }
         internal static string SelectedWeapon => WeaponName(Selected);
         internal static string SlotName(StudentWeaponSlot slot) => slots[(int)slot].label;
-        internal static string WeaponName(StudentWeaponSlot slot) => slots[(int)slot].weapon;
+        internal static string WeaponName(StudentWeaponSlot slot) => slot == StudentWeaponSlot.Primary
+            ? HeavyGuns.Name(LocalPrimary) : slots[(int)slot].weapon;
+
+        private static ulong LocalUid => UnitManager.IsSingletonActive() ? UnitManager.Instance.localPlayerUID : 0;
+        internal static StudentGun LocalPrimary => PrimaryOf(LocalUid);
+        internal static StudentGun PrimaryOf(ulong uid) => primaryByUid.GetValueOrDefault(uid);
+        internal static StudentGun GunFor(ulong uid, StudentWeaponSlot slot) => slot == StudentWeaponSlot.Secondary
+            ? StudentGun.Pistol : PrimaryOf(uid);
+
+        internal static void SetPrimary(ulong uid, StudentGun gun)
+        {
+            if (PrimaryOf(uid) == gun) return;
+            primaryByUid[uid] = gun;
+            if (uid == LocalUid) RefreshPrimary();
+        }
+
+        internal static void WritePrimaryState(BioChemStateDto dto)
+        {
+            dto.primaryUids = new long[primaryByUid.Count];
+            dto.primaryGuns = new int[primaryByUid.Count];
+            int index = 0;
+            foreach (var pair in primaryByUid)
+            {
+                dto.primaryUids[index] = (long)pair.Key;
+                dto.primaryGuns[index++] = (int)pair.Value;
+            }
+        }
+
+        internal static void ReadPrimaryState(BioChemStateDto dto)
+        {
+            StudentGun previous = LocalPrimary;
+            primaryByUid.Clear();
+            if (dto.primaryUids != null && dto.primaryGuns?.Length == dto.primaryUids.Length)
+            {
+                for (int i = 0; i < dto.primaryUids.Length; i++)
+                    if (dto.primaryUids[i] != 0 && (dto.primaryGuns[i] == (int)StudentGun.Barrett || dto.primaryGuns[i] == (int)StudentGun.Minigun))
+                        primaryByUid[(ulong)dto.primaryUids[i]] = (StudentGun)dto.primaryGuns[i];
+            }
+            if (LocalPrimary != previous) RefreshPrimary();
+        }
+
+        private static void RefreshPrimary()
+        {
+            Ak47Weapon.OnPrimaryChanged();
+            var view = SingletonT<UIManager>.Instance.GetOpenUI(EUIWindowType.BattleMain) as UIBattleMainView;
+            view?.mGuideKeyItemPanel?.RefreshPlayerIdentify();
+        }
 
         internal static bool CanSelect(Unit student) => student != null && student.isPlayer && student.isActived
             && !student.IsDead && student.IsStudent && !ModEntry.infected.Contains(student.UID)
@@ -158,6 +205,7 @@ public struct BioChemWeaponSlotMessage : NetworkMessage
         {
             if (serverSelection.Remove(uid, out var slot)) slots[(int)slot].holster?.Invoke(uid);
             slotByUid.Remove(uid);
+            primaryByUid.Remove(uid);
             if (UnitManager.IsSingletonActive() && uid == UnitManager.Instance.localPlayerUID)
                 Selected = StudentWeaponSlot.None;
         }
@@ -166,6 +214,7 @@ public struct BioChemWeaponSlotMessage : NetworkMessage
         {
             foreach (ulong uid in new List<ulong>(serverSelection.Keys)) RemovePlayer(uid);
             slotByUid.Clear();
+            primaryByUid.Clear();
             Selected = StudentWeaponSlot.None;
         }
 

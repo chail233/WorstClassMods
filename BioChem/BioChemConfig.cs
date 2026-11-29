@@ -8,10 +8,15 @@ namespace BioChem
     public class BioChemConfig
     {
         internal const int MaxInitialInfectedStudents = 50;
+        internal const int MinSupplyRefreshSeconds = 5;
+        internal const int MaxSupplyRefreshSeconds = 180;
+        internal const int MaxSupplyBoxesPerWave = 10;
 
         public int arenaMap = -1;                 // -1 表示旧版文件，按 useQuarantineDepot 迁移
         public bool useQuarantineDepot;
         public int initialInfectedStudents = 1;  // 正式上课时随机感染的人数，0 = 关闭
+        public int supplyRefreshSeconds = 20;
+        public int supplyBoxesPerWave = 3;        // 每批重新放置的箱数，0 = 关闭
         public float pillarInfectSeconds = 10f;   // 挂柱多久后被感染（CF 节奏：抓到很快滚雪球）
         public int teacherMaxHp = 90;             // 大老师 HP
         public int teacherHpPerWrite = 9;         // 大老师和小老师每次写完板书回复的 HP
@@ -61,6 +66,7 @@ namespace BioChem
         public static BioChemConfig Instance;
         private static string s_ConfigPath;
         private static int localArenaSetting;
+        private static int localSupplyRefreshSeconds, localSupplyBoxesPerWave;
 
         public static void Load(string configDir, Action<string> log)
         {
@@ -85,15 +91,15 @@ namespace BioChem
                 log("配置读取失败，使用默认值：" + e.Message);
             }
             config.Clamp();
-            localArenaSetting = config.arenaMap;
             Instance = config;
+            RememberLocalRoundSettings();
         }
 
         // 面板编辑后写回磁盘（只有房主本机的文件需要持久化）
         public static void Save(Action<string> log)
         {
             if (Instance == null || s_ConfigPath == null) return;
-            localArenaSetting = Instance.arenaMap;
+            RememberLocalRoundSettings();
             try
             {
                 File.WriteAllText(s_ConfigPath, JsonUtility.ToJson(Instance, prettyPrint: true));
@@ -104,7 +110,19 @@ namespace BioChem
             }
         }
 
-        internal static void RestoreLocalArenaSetting() => Instance.arenaMap = localArenaSetting;
+        private static void RememberLocalRoundSettings()
+        {
+            localArenaSetting = Instance.arenaMap;
+            localSupplyRefreshSeconds = Instance.supplyRefreshSeconds;
+            localSupplyBoxesPerWave = Instance.supplyBoxesPerWave;
+        }
+
+        internal static void RestoreLocalRoundSettings()
+        {
+            Instance.arenaMap = localArenaSetting;
+            Instance.supplyRefreshSeconds = localSupplyRefreshSeconds;
+            Instance.supplyBoxesPerWave = localSupplyBoxesPerWave;
+        }
 
         // 数值边界。Load / 面板编辑 / 客机应用房主数值后都要走一遍
         public void Clamp()
@@ -112,6 +130,8 @@ namespace BioChem
             if (arenaMap == -1) arenaMap = useQuarantineDepot ? (int)BioChemMap.QuarantineDepot : (int)BioChemMap.Campus;
             if (arenaMap < (int)BioChemMap.Campus || arenaMap > (int)BioChemMap.DistilleryYard) arenaMap = (int)BioChemMap.Campus;
             initialInfectedStudents = Mathf.Clamp(initialInfectedStudents, 0, MaxInitialInfectedStudents);
+            supplyRefreshSeconds = Mathf.Clamp(supplyRefreshSeconds, MinSupplyRefreshSeconds, MaxSupplyRefreshSeconds);
+            supplyBoxesPerWave = Mathf.Clamp(supplyBoxesPerWave, 0, MaxSupplyBoxesPerWave);
             pillarInfectSeconds = Mathf.Max(1f, pillarInfectSeconds);
             teacherMaxHp = Mathf.Max(1, teacherMaxHp);
             teacherHpPerWrite = Mathf.Max(0, teacherHpPerWrite);

@@ -279,6 +279,10 @@ namespace BioChem
         {
             new NumField { Label="开局感染人数", Step=1, Min=0, Max=BioChemConfig.MaxInitialInfectedStudents, Int=true,
                 Get=()=>ModEntry.Config.initialInfectedStudents, Set=v=>ModEntry.Config.initialInfectedStudents=Mathf.RoundToInt(v) },
+            new NumField { Label="补给周期(秒)", Step=5, Min=BioChemConfig.MinSupplyRefreshSeconds, Max=BioChemConfig.MaxSupplyRefreshSeconds, Int=true,
+                Get=()=>ModEntry.Config.supplyRefreshSeconds, Set=v=>ModEntry.Config.supplyRefreshSeconds=Mathf.RoundToInt(v) },
+            new NumField { Label="每批补给箱", Step=1, Min=0, Max=BioChemConfig.MaxSupplyBoxesPerWave, Int=true,
+                Get=()=>ModEntry.Config.supplyBoxesPerWave, Set=v=>ModEntry.Config.supplyBoxesPerWave=Mathf.RoundToInt(v) },
             new NumField { Label="挂柱感染(秒)", Step=1, Min=1, Max=600, Int=true,
                 Get=()=>ModEntry.Config.pillarInfectSeconds, Set=v=>ModEntry.Config.pillarInfectSeconds=Mathf.RoundToInt(v) },
             new NumField { Label="大老师HP", Step=1, Min=1, Max=999, Int=true,

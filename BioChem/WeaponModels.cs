@@ -7,7 +7,7 @@ namespace BioChem
     /// <summary>
     /// 武器模型共享工具（AK47/手枪/军刀/手雷共用）：运行时 OBJ 解析 + 归一化 + 材质与方块拼装小工具。
     /// OBJ 约定：文件坐标里武器口/刀尖沿 -Z（AK 打包文件的朝向），加载后按 modelYawDeg 绕 Y 旋转把正面转到 +Z，
-    /// 总长（包围盒 Z 边）缩放到 normalizeLength，包围盒中心移到原点；objMuzzle 是口部在文件坐标里的位置，
+    /// normalizeLength 为正时按 Z 长度缩放并移到原点，为 0 时保留已对齐的部件坐标；objMuzzle 是口部在文件坐标里的位置，
     /// 传 null 则取旋转后包围盒最前端中心（通用兜底）。
     /// </summary>
     internal static class WeaponModels
@@ -91,8 +91,8 @@ namespace BioChem
             mesh.vertices = verts;
             mesh.normals = norms;
             mesh.RecalculateBounds();
-            Vector3 center = mesh.bounds.center;
-            float scale = normalizeLength / Mathf.Max(0.01f, mesh.bounds.size.z);
+            Vector3 center = normalizeLength > 0f ? mesh.bounds.center : Vector3.zero;
+            float scale = normalizeLength > 0f ? normalizeLength / Mathf.Max(0.01f, mesh.bounds.size.z) : 1f;
             for (int i = 0; i < verts.Length; i++)
                 verts[i] = (verts[i] - center) * scale; // 均匀缩放不改变已归一的法线方向
             mesh.vertices = verts;

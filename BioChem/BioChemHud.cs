@@ -23,6 +23,7 @@ namespace BioChem
         private Sprite idleSlot, selectedSlot, keyFrame, meterTrack;
         private Image accent;
         private Text identity, evolution, weapon, ammo, hint, damage, roster;
+        private Text primarySlotName;
         private Meter health;
 
         internal void Tick()
@@ -136,9 +137,10 @@ namespace BioChem
         {
             loadout = NewRect(root, "武器栏");
             weapon = Label(loadout, "已选武器", 22, Ink, bold: true);
-            Place(weapon.rectTransform, 0f, 0f, 160f, 31f);
+            const float weaponNameWidth = 108f;
+            Place(weapon.rectTransform, 0f, 0f, weaponNameWidth, 31f);
             ammo = Label(loadout, "弹药", 20, Gold, TextAnchor.MiddleRight);
-            Place(ammo.rectTransform, 160f, 0f, Width - Inset * 2f - 160f, 31f);
+            Place(ammo.rectTransform, weaponNameWidth, 0f, Width - Inset * 2f - weaponNameWidth, 31f);
 
             const float gap = 8f;
             float cellWidth = (Width - Inset * 2f - gap * (slotFrames.Length - 1)) / slotFrames.Length;
@@ -157,6 +159,7 @@ namespace BioChem
                 var item = Label(frame.transform, "武器", 20, slotWeapon == null ? Muted : Ink, TextAnchor.MiddleCenter, true);
                 Place(item.rectTransform, 0f, 26f, cellWidth, 27f);
                 item.text = slotWeapon ?? "—";
+                if (slot == StudentWeaponSlot.Primary) primarySlotName = item;
                 var label = Label(frame.transform, "栏位", 14, Muted, TextAnchor.MiddleCenter);
                 Place(label.rectTransform, 0f, 54f, cellWidth, 17f);
                 label.text = StudentWeapons.SlotName(slot);
@@ -168,6 +171,7 @@ namespace BioChem
             Place(loadout, Inset, y, Width - Inset * 2f, 114f);
             SetText(weapon, StudentWeapons.SelectedWeapon ?? (StudentWeapons.Selected == StudentWeaponSlot.None ? "武器" : "空栏位"));
             SetText(ammo, AmmoText());
+            SetText(primarySlotName, StudentWeapons.WeaponName(StudentWeaponSlot.Primary));
             for (int i = 0; i < slotFrames.Length; i++)
             {
                 bool selected = (int)StudentWeapons.Selected == i + 1;
@@ -185,7 +189,7 @@ namespace BioChem
             switch (StudentWeapons.Selected)
             {
                 case StudentWeaponSlot.Primary when Ak47Weapon.Equipped:
-                    return $"{Ak47Weapon.Mag}/{Ak47Weapon.MagSize} · 备弹 {ModEntry.SelfDartAmmo}/{config.dartMaxAmmo}";
+                    return $"{Ak47Weapon.Mag}/{Ak47Weapon.MagSize} · 备弹 {ModEntry.SelfDartAmmo}/{HeavyGuns.MaxAmmo(StudentWeapons.LocalPrimary)}";
                 case StudentWeaponSlot.Secondary when PistolWeapon.Equipped:
                     return $"{PistolWeapon.Mag}/{PistolWeapon.MagSize} · 备弹 {ModEntry.SelfPistolAmmo}/{config.pistolMaxAmmo}";
                 case StudentWeaponSlot.Melee:
@@ -233,17 +237,23 @@ namespace BioChem
                     : "没有手雷 · 吃东西随机补回";
             }
             else if (Ak47Weapon.Equipped)
-                action = ModEntry.SelfDartAmmo <= 0 ? "备弹耗尽 · 进食补充"
+                action = Ak47Weapon.CyclingBolt ? $"正在栓动 · {Ak47Weapon.BoltRemain:0.0} 秒"
+                    : ModEntry.SelfDartAmmo <= 0 ? "备弹耗尽 · 进食或拾取补给箱"
                     : Ak47Weapon.Reloading ? $"换弹中 · {Ak47Weapon.ReloadRemain:0.0} 秒"
-                    : "左键连发   右键瞄准   R 换弹";
+                    : StudentWeapons.LocalPrimary switch
+                    {
+                        StudentGun.Barrett => "按住右键开镜 · 左键单发 · R 换弹",
+                        StudentGun.Minigun => "按住左键高速连发 · R 换弹",
+                        _ => "左键连发   右键瞄准   R 换弹"
+                    };
             else if (StudentWeapons.Selected == StudentWeaponSlot.Primary)
             {
                 Unit mouthItem = self.GetComponent<MouthItemUseComponent>()?.currentMouthItem;
                 action = mouthItem != null && StudentWeapons.IsLocalGunItem(mouthItem)
                     ? "嘴部被占用 · 腾空后按 1 装备"
-                    : "AK47 未就绪 · 按 1 重试";
+                    : HeavyGuns.Name(StudentWeapons.LocalPrimary) + " 未就绪 · 按 1 重试";
             }
-            else action = "按 1 装备 AK47";
+            else action = "按 1 装备 " + HeavyGuns.Name(StudentWeapons.LocalPrimary);
             return classing && ModEntry.HunterUnlocked ? action + "\nG 变身老师猎手" : action;
         }
 
@@ -261,6 +271,9 @@ namespace BioChem
                 default:
                     break;
             }
+            StudentGun primary = StudentWeapons.LocalPrimary;
+            if (primary == StudentGun.Barrett) return $"巴雷特 伤害 {HeavyGuns.Damage(primary)} · 高速单发";
+            if (primary == StudentGun.Minigun) return $"加特林 单发 {HeavyGuns.Damage(primary)} · {Mathf.RoundToInt(1f / HeavyGuns.FireInterval(primary))} 发/秒";
             float bonus = ModEntry.DartDamageBonus();
             return bonus > 0f
                 ? $"AK47 伤害 {ModEntry.EffectiveDartDamage()}   ·   基础 {ModEntry.Config.dartDamage}   ·   感染 +{bonus:P0}"

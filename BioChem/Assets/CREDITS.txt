@@ -12,3 +12,8 @@ AK47 模型（备用 CC0）：OpenGameArt "Low Poly Weapon Pack"（CC0 公有领
   https://opengameart.org/content/low-poly-weapon-pack
 手雷模型/爆炸特效/音效：复用游戏原生闪光弹资源（无外部素材）
 倒计时语音来源：爱给网
+巴雷特样式狙击枪：byzmod3d 的 Low Poly Weapon Pack 中的 sniper.obj（CC0），保留网格并增加了制退器与可动枪栓。
+  https://opengameart.org/content/ak-47-low-poly-weapon-pack-wip
+加特林：Tech Knight 的 Gatling/Mini Gun（CC0），从 Blender 转为 OBJ，枪身和六管转子分开以支持旋转动画。
+  https://opengameart.org/content/gatlingmini-gun
+两把新主武器的开火音效均经现有 AK47 音效变调与音量调整获得。
