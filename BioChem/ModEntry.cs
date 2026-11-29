@@ -919,7 +919,7 @@ namespace BioChem
             if (Time.unscaledTime < mgNextFireAt) return;
             if (pistol ? SelfPistolAmmo <= 0 : selfDartAmmo <= 0) return; // 备弹耗尽（服务端 AmmoSync 权威校准，本地先扣保证手感）
             Unit self = UnitManager.Instance.localPlayer;
-            if (!StudentWeapons.CanSelect(self) || self.IsStun) return;
+            if (!StudentWeapons.CanAttack(self)) return;
             Unit mouthItem = self.GetComponent<MouthItemUseComponent>()?.currentMouthItem;
             if (!StudentWeapons.IsLocalGun(mouthItem) || !mouthItem.isActived) return;
             TaserComponent taser = mouthItem.GetComponent<TaserComponent>();
@@ -1029,7 +1029,9 @@ namespace BioChem
             {
                 if (!enabled || !ServerClassActive() || !UnitManager.IsSingletonActive()) return;
                 ulong sender = ResolveSender(connection);
-                if (sender == 0 || infected.Contains(sender)) return; // 感染者没有武器
+                if (sender == 0) return;
+                Unit shooter = UnitManager.Instance.GetUnitByUID(sender);
+                if (!StudentWeapons.CanAttack(shooter)) return;
                 bool pistol = StudentWeapons.ServerSelectionOf(sender) == StudentWeaponSlot.Secondary;
                 if (Time.unscaledTime < (mgFireUntil.TryGetValue(sender, out float until) ? until : 0f)) return;
                 uint sequence = (uint)(message.TargetUID & ShotSequenceMask);
@@ -1040,9 +1042,7 @@ namespace BioChem
                 float dirMag = message.Direction.sqrMagnitude;
                 if (dirMag < 0.5f || dirMag > 1.5f || message.Speed <= 0f || message.Range <= 0f || message.Radius <= 0f) return;
                 // 射手嘴上必须真挂着已发放的承载物（防伪造）
-                Unit shooter = UnitManager.Instance.GetUnitByUID(sender);
-                Unit mouthItem = shooter != null && shooter.isActived && !shooter.IsDead && shooter.IsStudent
-                    ? shooter.GetComponent<MouthItemUseComponent>()?.currentMouthItem : null;
+                Unit mouthItem = shooter.GetComponent<MouthItemUseComponent>()?.currentMouthItem;
                 if (mouthItem == null || !mouthItem.isActived || !issuedTaser.TryGetValue(sender, out ulong itemUid)
                     || mouthItem.UID != itemUid) return;
 
@@ -1533,11 +1533,10 @@ namespace BioChem
         private static void TryTransformHunter(ulong uid)
         {
             if (!enabled || !ServerClassActive() || uid == 0) return;
-            if (infected.Contains(uid) || hunters.Contains(uid) || killedTeachers.Contains(uid)) return;
+            if (killedTeachers.Contains(uid)) return;
             if (!UnitManager.IsSingletonActive()) return;
             Unit student = UnitManager.Instance.GetUnitByUID(uid);
-            if (student == null || !student.isActived || student.IsDead || student.IsStun) return;
-            if (student.UnitSubType != EUnitSubType.Student || student.CurState() == 103) return;
+            if (!StudentWeapons.CanAttack(student) || student.UnitSubType != EUnitSubType.Student) return;
             if (RemainingStudents() > Config.hunterTriggerStudents) return;
             hunters.Add(uid);
             hp[uid] = Config.hunterHp;
@@ -1753,10 +1752,7 @@ namespace BioChem
         private static void TickStudentMelee()
         {
             if (!enabled || StudentWeapons.Selected != StudentWeaponSlot.Melee || !CanClassAct()) return;
-            if (!UnitManager.IsSingletonActive()) return;
-            Unit selfUnit = UnitManager.Instance.GetUnitByUID(UnitManager.Instance.localPlayerUID);
-            if (selfUnit == null || !selfUnit.isActived || selfUnit.IsDead || selfUnit.IsStun || !StudentWeapons.CanSelect(selfUnit)) return;
-            float now = Time.unscaledTime;
+            Unit selfUnit = UnitManager.Instance.localPlayer;
 
             // 右键重击（边沿检测：这一帧按下）
             bool heavyHeld = false;
@@ -1764,6 +1760,9 @@ namespace BioChem
                 InputManager.Instance.TryGetUseControlPressed(eCmdType.UseItem2, out heavyHeld);
             bool heavyPressed = heavyHeld && !localKukriHeavyHeld;
             localKukriHeavyHeld = heavyHeld;
+            if (!StudentWeapons.CanAttack(selfUnit)) return;
+
+            float now = Time.unscaledTime;
             if (heavyPressed)
             {
                 if (now >= localKukriHeavyReadyAt)
@@ -1814,14 +1813,18 @@ namespace BioChem
         private static void TickKukriFeedback()
         {
             if (localFeedbacks.Count == 0 || !UnitManager.IsSingletonActive()) return;
+            Unit self = UnitManager.Instance.localPlayer;
+            if (!StudentWeapons.CanAttack(self))
+            {
+                localFeedbacks.Clear();
+                return;
+            }
             float now = Time.unscaledTime;
             for (int i = localFeedbacks.Count - 1; i >= 0; i--)
             {
                 if (now < localFeedbacks[i].executeAt) continue;
                 var feedback = localFeedbacks[i];
                 localFeedbacks.RemoveAt(i);
-                Unit self = UnitManager.Instance.GetUnitByUID(UnitManager.Instance.localPlayerUID);
-                if (self == null || !self.isActived) continue;
                 Vector3 forward = Vector3.zero;
                 if (MonoSingletonT<SceneManager>.IsSingletonActive())
                 {
@@ -1854,9 +1857,9 @@ namespace BioChem
             {
                 if (!enabled || !ServerClassActive() || !UnitManager.IsSingletonActive()) return;
                 ulong sender = ResolveSender(connection);
-                if (sender == 0 || infected.Contains(sender) || hunters.Contains(sender)) return;
+                if (sender == 0) return;
                 Unit attacker = UnitManager.Instance.GetUnitByUID(sender);
-                if (attacker == null || !attacker.isActived || attacker.IsDead || attacker.IsStun) return;
+                if (!StudentWeapons.CanAttack(attacker)) return;
                 var readyDict = heavy ? kukriHeavyReadyAt : kukriLightReadyAt;
                 if (Time.unscaledTime < (readyDict.TryGetValue(sender, out float readyAt) ? readyAt : 0f)) return;
                 Vector3 origin = message.Origin;
@@ -1880,7 +1883,7 @@ namespace BioChem
             }
         }
 
-        // 到点的延迟判定：攻击者挥刀途中被打断（死亡/眩晕）=落空；晕眩目标可补刀（同猎手口径）
+        // 被抓、挂柱、眩晕等状态会中断已出手但尚未命中的挥刀。
         private static void TickPendingStrikes()
         {
             if (pendingStrikes.Count == 0 || !UnitManager.IsSingletonActive()) return;
@@ -1888,10 +1891,14 @@ namespace BioChem
             for (int i = pendingStrikes.Count - 1; i >= 0; i--)
             {
                 var strike = pendingStrikes[i];
+                Unit attacker = UnitManager.Instance.GetUnitByUID(strike.attacker);
+                if (!StudentWeapons.CanAttack(attacker))
+                {
+                    pendingStrikes.RemoveAt(i);
+                    continue;
+                }
                 if (now < strike.executeAt) continue;
                 pendingStrikes.RemoveAt(i);
-                Unit attacker = UnitManager.Instance.GetUnitByUID(strike.attacker);
-                if (attacker == null || !attacker.isActived || attacker.IsDead || attacker.IsStun) continue;
                 Vector3 forward = strike.direction;
                 forward.y = 0f;
                 if (forward.sqrMagnitude < 0.0001f) { forward = attacker.transform.forward; forward.y = 0f; }
@@ -1956,9 +1963,8 @@ namespace BioChem
         {
             if (!enabled || StudentWeapons.Selected != StudentWeaponSlot.Throwable || !CanClassAct()) return;
             if (!Input.GetMouseButtonDown(0)) return;
-            if (!UnitManager.IsSingletonActive()) return;
-            Unit selfUnit = UnitManager.Instance.GetUnitByUID(UnitManager.Instance.localPlayerUID);
-            if (selfUnit == null || !selfUnit.isActived || selfUnit.IsDead || selfUnit.IsStun || !StudentWeapons.CanSelect(selfUnit)) return;
+            Unit selfUnit = UnitManager.Instance.localPlayer;
+            if (!StudentWeapons.CanAttack(selfUnit)) return;
             if (selfGrenadeCount <= 0) return;
             if (Time.unscaledTime < localGrenadeReadyAt) return;
             if (!MonoSingletonT<SceneManager>.IsSingletonActive()) return;
@@ -1997,14 +2003,14 @@ namespace BioChem
             {
                 if (!enabled || !ServerClassActive() || !UnitManager.IsSingletonActive()) return;
                 ulong sender = ResolveSender(connection);
-                if (sender == 0 || infected.Contains(sender) || hunters.Contains(sender)) return;
+                if (sender == 0) return;
                 if (Time.unscaledTime < (grenadeThrowReadyAt.TryGetValue(sender, out float readyAt) ? readyAt : 0f)) return;
                 if (GetGrenadeCount(sender) <= 0) return;
                 if (float.IsNaN(message.Origin.x) || float.IsInfinity(message.Origin.x)
                     || float.IsNaN(message.Velocity.x) || float.IsInfinity(message.Velocity.x)) return;
                 if (message.Velocity.sqrMagnitude < 0.01f || message.Velocity.sqrMagnitude > 900f) return; // 抛速门槛
                 Unit thrower = UnitManager.Instance.GetUnitByUID(sender);
-                if (thrower == null || !thrower.isActived || thrower.IsDead || thrower.IsStun) return;
+                if (!StudentWeapons.CanAttack(thrower)) return;
                 if ((new Vector3(message.Origin.x, 0f, message.Origin.z) - new Vector3(thrower.Position.x, 0f, thrower.Position.z)).sqrMagnitude > 25f) return; // 5m 伪造门槛
                 grenadeThrowReadyAt[sender] = Time.unscaledTime + GrenadeThrowInterval;
                 grenadeCount[sender] = GetGrenadeCount(sender) - 1;
@@ -2579,12 +2585,9 @@ namespace BioChem
 
         private static bool CanTransformHunter()
         {
-            if (!enabled || !CanClassAct() || !UnitManager.IsSingletonActive()) return false;
-            ulong self = UnitManager.Instance.localPlayerUID;
-            if (infected.Contains(self) || hunters.Contains(self)) return false;
-            Unit selfUnit = UnitManager.Instance.GetUnitByUID(self);
-            if (selfUnit == null || !selfUnit.isActived || selfUnit.IsDead || selfUnit.IsStun) return false;
-            if (selfUnit.UnitSubType != EUnitSubType.Student || selfUnit.CurState() == 103) return false;
+            if (!enabled || !CanClassAct()) return false;
+            Unit selfUnit = UnitManager.Instance.localPlayer;
+            if (!StudentWeapons.CanAttack(selfUnit) || selfUnit.UnitSubType != EUnitSubType.Student) return false;
             return RemainingStudents() <= Config.hunterTriggerStudents;
         }
 

@@ -52,6 +52,16 @@ public struct BioChemWeaponSlotMessage : NetworkMessage
             && !student.IsDead && student.IsStudent && !ModEntry.infected.Contains(student.UID)
             && !ModEntry.hunters.Contains(student.UID);
 
+        internal static bool CanAttack(Unit student) => CanSelect(student) && !student.IsStun && !IsRestrained(student);
+
+        private static bool IsRestrained(Unit student)
+        {
+            var state = (EUnitFsmStateType)student.CurState();
+            // 扛起远端学生时，服务端已设置 catcher，学生自己的 FSM 状态随后才同步。
+            return state == EUnitFsmStateType.StudentBeCatched || state == EUnitFsmStateType.StudentPunished
+                || student.GetComponent<BeCatchedComponent>()?.catcher != null;
+        }
+
         internal static bool IsValid(byte slot) => slot > (byte)StudentWeaponSlot.None && slot < slots.Length;
 
         internal static StudentWeaponSlot ReadSlotKey(Keyboard keyboard)
