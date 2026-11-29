@@ -355,7 +355,7 @@ namespace BioChem
                 // 我们的吹箭没有原版眩晕：只在本次原生结算窗口里让 TryStun 返回 false（学生被打=完全无效）
                 harmony.Patch(AccessTools.Method(typeof(TaserProjectile), "TryStun"),
                     prefix: new HarmonyMethod(typeof(ModEntry), "BeforeTaserTryStun"));
-                // 减速客机保底（原生 TaserHit_S2C 全端必达，见 AfterTaserHitApply）
+                // 捕获原生在服务端确认的命中，再广播生化扣血和减速。
                 harmony.Patch(AccessTools.Method(typeof(TaserProjectile), "ApplyHit"),
                     postfix: new HarmonyMethod(typeof(ModEntry), "AfterTaserHitApply"));
                 // 连发模式吞掉原生单击开火（否则一发就把嘴里的吹箭消耗掉），由 mod 连发循环接管；瞄准不受影响
@@ -1171,14 +1171,7 @@ namespace BioChem
                     damage = EffectiveDartDamage();
                 }
                 int newHp = ApplyTeacherDamage(target.UID, damage, impact.userUID);
-                var hit = new BioChemDartMessage
-                {
-                    TargetUID = target.UID,
-                    TargetHp = newHp,
-                    SlowStacks = stacks
-                };
-                Broadcast(hit);
-                ApplyDartHit(hit);
+                PublishDartHit(target.UID, newHp, stacks);
                 if (pistolShot)
                     Log("[状态] 手枪命中 " + GetName(target.UID) + "（伤害 " + damage + "），HP " + hp[target.UID]);
                 else
@@ -1191,7 +1184,20 @@ namespace BioChem
             }
         }
 
-        // 各端把被命中者的减速层数校准到服务端权威值（SlowStacks）；弹道/音效/特效由原生 ApplyHit 播放
+        private static void PublishDartHit(ulong targetUid, int targetHp, byte slowStacks)
+        {
+            var hit = new BioChemDartMessage
+            {
+                Kind = BioChemDartMessage.Hit,
+                TargetUID = targetUid,
+                TargetHp = targetHp,
+                SlowStacks = slowStacks
+            };
+            Broadcast(hit);
+            ApplyDartHit(hit);
+        }
+
+        // 房主和客机都按服务端确认的层数更新减速。
         private static void ApplyDartHit(BioChemDartMessage message)
         {
             if (message.TargetHp >= 0) hp[message.TargetUID] = message.TargetHp;
@@ -1207,26 +1213,10 @@ namespace BioChem
             }
         }
 
-        // 减速客机保底：受害者本机盲加一层，Hit 校准广播到达时拉回服务端权威值
+        // 原生只在服务端校验通过后才构造命中消息，消息包含已验证的射手。
         public static void AfterTaserHitApply(TaserHit_S2C message)
         {
-            if (!enabled) return;
-            if (NetRuntime.IsServer)
-            {
-                // 由原生生成的命中消息包含已验证的射手，未通过校验的请求不会到这里。
-                acceptedTaserHit = message;
-                return;
-            }
-            if (!message.collided || !IsModDartUid(message.itemUID) || IsPistolShotUid(message.itemUID)) return; // 手枪不减速
-            if (!UnitManager.IsSingletonActive()) return;
-            if (message.targetUID != UnitManager.Instance.localPlayerUID) return;
-            Unit self = UnitManager.Instance.GetUnitByUID(message.targetUID);
-            if (self == null || !self.isActived || self.IsDead || !self.IsTeacher) return;
-            if (hunters.Contains(self.UID) || downedUntil.ContainsKey(self.UID)) return; // 猎手/倒地不吃吹箭减速
-            PruneSelfSlow();
-            if (selfSlowExpiries.Count >= Config.dartSlowMaxStacks)
-                selfSlowExpiries.RemoveAt(0);
-            selfSlowExpiries.Add(Time.unscaledTime + Config.dartSlowSeconds);
+            if (enabled && NetRuntime.IsServer) acceptedTaserHit = message;
         }
 
         // ===== 吃东西补弹检测 =====
@@ -2066,14 +2056,7 @@ namespace BioChem
                     int newHp = ApplyTeacherDamage(victim, damage, owner);
                     Log("[状态] 生化手雷炸到 " + GetName(victim) + "（伤害 " + damage + "），HP " + newHp);
                     if (newHp <= 0) DownUnit(victim); // 归零晕倒复活（学生武器口径，同 AK47）
-                    else
-                    {
-                        // 复用 Dart/Hit 逐目标同步 HP；SlowStacks 带当前权威层数（手雷不加减速，防误清已有减速）
-                        byte stacks = (byte)PruneServerSlow(victim).Count;
-                        var hit = new BioChemDartMessage { TargetUID = victim, TargetHp = newHp, SlowStacks = stacks };
-                        Broadcast(hit);
-                        ApplyDartHit(hit);
-                    }
+                    else PublishDartHit(victim, newHp, (byte)PruneServerSlow(victim).Count);
                 }
                 var explode = new BioChemGrenadeMessage { Kind = BioChemGrenadeMessage.Explode, UserUID = owner, Seq = seq, Position = position };
                 Broadcast(explode);
