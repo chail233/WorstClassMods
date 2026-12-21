@@ -311,8 +311,16 @@ namespace BioChem
                 harmony.Patch(AccessTools.Method(typeof(UnitMessageHandler), "OnChalkHitRequest"),
                     prefix: new HarmonyMethod(typeof(ModEntry), "BeforeChalkHit"));
                 // 粉笔（远程弹体）打猎手：碰撞过滤与触发门槛都按 IsTeacher 拒收目标，补丁放行猎手
-                harmony.Patch(AccessTools.Method(typeof(ProjectileComponent), "IsValidCollision"),
-                    prefix: new HarmonyMethod(typeof(ModEntry), "BeforeChalkCollision"));
+                var contact = AccessTools.Method(typeof(ProjectileComponent), "AcceptsChalkContact",
+                    new[] { typeof(Collider), typeof(bool) });
+                if (contact != null)
+                    harmony.Patch(contact, prefix: new HarmonyMethod(typeof(ModEntry), nameof(BeforeChalkContact)));
+                else
+                {
+                    var legacy = AccessTools.Method(typeof(ProjectileComponent), "IsValidCollision")
+                        ?? throw new MissingMethodException(nameof(ProjectileComponent), "AcceptsChalkContact / IsValidCollision");
+                    harmony.Patch(legacy, prefix: new HarmonyMethod(typeof(ModEntry), nameof(BeforeChalkCollision)));
+                }
                 harmony.Patch(AccessTools.Method(typeof(ProjectileComponent), "OnTriggerEnter",
                         new Type[] { typeof(Unit), typeof(UnityEngine.Collider) }),
                     prefix: new HarmonyMethod(typeof(ModEntry), "BeforeChalkTriggerEnter"),
@@ -2203,12 +2211,20 @@ namespace BioChem
 
         private static readonly int ChalkHitBoxLayer = LayerMask.NameToLayer("HitBox");
 
+        // 新版分别扫描学生和场景障碍，猎手只参与学生扫描。
+        private static bool BeforeChalkContact(ProjectileComponent __instance, Collider other,
+            bool studentsOnly, ref bool __result)
+        {
+            if (!enabled || !studentsOnly) return true;
+            return BeforeChalkCollision(other, __instance.netData.CreaterUID, ref __result);
+        }
+
         // 射手是教师阵营且目标是存活猎手时按学生同款 HitBox 层规则放行，其余交回原生判定
         public static bool BeforeChalkCollision(Collider other, ulong shooterUid, ref bool __result)
         {
             if (!enabled || other == null || !UnitManager.IsSingletonActive()) return true;
             Unit shooter = UnitManager.Instance.GetUnitByUID(shooterUid);
-            if (shooter == null || !shooter.isActived || !shooter.IsTeacher) return true; // 学生的粉笔不打自己人
+            if (shooter == null || !shooter.isActived || !shooter.IsTeacher || hunters.Contains(shooterUid)) return true;
             ObjectModel componentInParent = other.GetComponentInParent<ObjectModel>();
             Unit unit = componentInParent != null ? UnitManager.Instance.GetUnitByUID(componentInParent.UID) : null;
             if (unit == null || !unit.isActived || unit.IsDead || !hunters.Contains(unit.UID)) return true;
