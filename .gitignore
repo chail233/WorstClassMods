@@ -25,3 +25,9 @@ Workshop/.content/
 
 # 转换器/排查临时输出
 Tools/out/
+
+# 三门峡外高仅提交源码，生成的地图、渲染图和工坊发布文件留在本地
+/Sanmenxia/Maps/
+/MapModels/Sanmenxia/
+/Workshop/Sanmenxia/
+__pycache__/

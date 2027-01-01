@@ -1,0 +1,13 @@
+{
+  "id": "worstclass.sanmenxia",
+  "name": "三门峡外高整合包",
+  "author": "chail",
+  "version": "0.1.0",
+  "description": "校园参观预览版，暂未加入独立玩法。进入房间后，在课前打开设置里的「三门峡外高」，即可前往升旗广场或返回大厅。仅开放室外区域，使用电影画质。无需生化模式，联机时所有玩家都要启用同一版本。",
+  "apiVersion": 1,
+  "assembly": "Sanmenxia.dll",
+  "entryType": "Sanmenxia.ModEntry",
+  "affectsNetworkMessages": true,
+  "dependencies": [],
+  "conflicts": []
+}

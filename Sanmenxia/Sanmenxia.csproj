@@ -1,0 +1,51 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <AssemblyName>Sanmenxia</AssemblyName>
+    <RootNamespace>Sanmenxia</RootNamespace>
+    <Version>0.1.0</Version>
+    <CampusCover>..\MapModels\Sanmenxia\Unity\行政楼.png</CampusCover>
+    <CampusCover Condition="!Exists('$(CampusCover)')">..\MapModels\Sanmenxia\升旗广场.png</CampusCover>
+    <CampusAssetsReady Condition="Exists('$(CampusCover)') and Exists('Maps\Sanmenxia.Scene.gz') and Exists('Maps\Sanmenxia.Radiance.gz') and Exists('Maps\Sanmenxia.Landscape.gz') and Exists('Maps\Sanmenxia.Probes.gz')">true</CampusAssetsReady>
+    <IsGameMod Condition="'$(CampusAssetsReady)' != 'true'">false</IsGameMod>
+    <DefineConstants Condition="'$(SmxTest)' == 'true'">$(DefineConstants);SMX_TEST</DefineConstants>
+    <IsGameMod Condition="'$(SmxTest)' == 'true'">false</IsGameMod>
+  </PropertyGroup>
+  <Target Name="CheckCampusAssets" BeforeTargets="PrepareForBuild" Condition="'$(CampusAssetsReady)' != 'true'">
+    <Warning Text="三门峡外高缺少生成资源，本次只检查源码，不部署到游戏。生成步骤见 Sanmenxia/README.md。" />
+  </Target>
+  <ItemGroup Condition="'$(CampusAssetsReady)' == 'true'">
+    <EmbeddedResource Include="Maps\Sanmenxia.Scene.gz;Maps\Sanmenxia.Landscape.gz;Maps\Sanmenxia.Probes.gz;Maps\Sanmenxia.Radiance.gz" LogicalName="%(Filename)" WithCulture="false" />
+    <EmbeddedResource Include="$(CampusCover)" LogicalName="Sanmenxia.Cover" WithCulture="false" />
+  </ItemGroup>
+  <ItemGroup>
+    <Compile Include="..\Tools\CampusPreview.cs" Condition="'$(SmxTest)' == 'true'" />
+    <Reference Include="UnityEngine.ImageConversionModule">
+      <HintPath>$(ManagedDir)\UnityEngine.ImageConversionModule.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="Unity.RenderPipelines.Core.Runtime">
+      <HintPath>$(ManagedDir)\Unity.RenderPipelines.Core.Runtime.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="Unity.RenderPipelines.Universal.Runtime">
+      <HintPath>$(ManagedDir)\Unity.RenderPipelines.Universal.Runtime.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="UnityEngine.PhysicsModule">
+      <HintPath>$(ManagedDir)\UnityEngine.PhysicsModule.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="UnityEngine.UIModule">
+      <HintPath>$(ManagedDir)\UnityEngine.UIModule.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="UnityEngine.UI">
+      <HintPath>$(ManagedDir)\UnityEngine.UI.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="UniTask">
+      <HintPath>$(ManagedDir)\UniTask.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+  </ItemGroup>
+</Project>
